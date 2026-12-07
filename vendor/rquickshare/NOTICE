@@ -18,6 +18,8 @@ Modified for Omarchy Quick Share on 2026-10-09:
   Its provenance and modification notice are in ../mdns-sd/NOTICE.
 - 2026-11-15, version 0.3.8: supervise Bluetooth backend replacement after
   adapter outages and make discovery/outgoing connections follow the live instance.
+- 2026-12-07, version 0.3.9: make Bluetooth reconstruction cancellation-aware
+  and bound shutdown while preserving durable recovery for unconfirmed settings.
 
 The Google-origin protobuf schemas preserve their Apache-2.0 headers.
 The modified offline_wire_formats.proto carries a change notice; the full

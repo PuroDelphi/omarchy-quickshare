@@ -30,10 +30,10 @@
 //! including an encoded adapter Alias. Each owned Alias/discoverability property
 //! is restored independently when visibility ends and on shutdown; intervening
 //! user changes to that property are preserved. Powered is never changed. Callers
-//! must cancel and await `run`, not abort its task, for confirmed restoration
-//! (Drop additionally schedules one best-effort attempt). A private, durable
-//! per-adapter journal recovers owned settings after SIGKILL/restart, including
-//! when the next startup is invisible. It never stores session keys.
+//! must cancel and await `run`, not abort its task, for confirmed restoration.
+//! Cleanup shares the engine's absolute shutdown deadline; Drop never starts
+//! untracked D-Bus work. A private, durable per-adapter journal retains every
+//! unconfirmed setting for restart recovery, including invisible startup.
 //!
 //! Visible Sharing endpoint info cannot use Nearby fast advertisements: even
 //! a one-byte name needs 19 bytes, whereas fast endpoint info allows only 17.
@@ -62,9 +62,9 @@
 //! window cannot restart after a delayed GATT cleanup. The healthy policy cycle
 //! is 12s (<45s peer lease); confirmation/readers/cleanup may defer it. Failures
 //! stop the scheduler rather than retry/reset.
-//! A separate, awaited lifetime publisher task keeps Profile1 admission
-//! responsive while serialized radio work waits; timers are policy deadlines,
-//! never sleeps guessed to let firmware settle.
+//! A concurrently polled, awaited lifetime publisher keeps Profile1 admission
+//! responsive while serialized radio work waits, without a detached child task.
+//! Timers are policy deadlines, never sleeps guessed to let firmware settle.
 //! D-Bus advertising unregister replies confirm daemon ownership removal;
 //! BlueZ does not expose a separate per-advertisement firmware completion ack.
 //! Other clients can race a D-Bus state snapshot; the lock serializes our
@@ -72,6 +72,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -97,6 +98,7 @@ use uuid::Uuid;
 use crate::channel::{ChannelDirection, ChannelMessage};
 use crate::transport::TransportStream;
 use crate::{DeviceType, EndpointInfo, Visibility};
+use crate::{Shutdown, ShutdownExpired, StartupCancelled};
 
 #[path = "bluetooth_discovery.rs"]
 mod discovery;
@@ -220,6 +222,7 @@ struct RadioCoordinator {
     state: Mutex<RadioState>,
     paused: watch::Sender<bool>,
     schedule: watch::Sender<Option<BleRoleWindow>>,
+    shutdown: Arc<Shutdown>,
     connections: HciConnections,
 }
 
@@ -318,7 +321,7 @@ async fn bluez_call<T: serde::Serialize + zbus::zvariant::Type>(
 }
 
 impl RadioCoordinator {
-    async fn new(adapter: Adapter) -> Result<Arc<Self>> {
+    async fn new(adapter: Adapter, shutdown: Arc<Shutdown>) -> Result<Arc<Self>> {
         let bus = timeout(OPERATION_TIMEOUT, zbus::Connection::system())
             .await
             .context("opening owned Bluetooth coordination bus timed out")??;
@@ -341,6 +344,7 @@ impl RadioCoordinator {
             }),
             paused,
             schedule,
+            shutdown,
             connections,
         }))
     }
@@ -488,6 +492,10 @@ impl RadioCoordinator {
     }
 
     async fn resume(&self, state: &mut RadioState) -> Result<()> {
+        if self.shutdown.token.is_cancelled() {
+            state.scan_requested = false;
+            return Ok(());
+        }
         self.refresh_connections(state)?;
         if state.permits_scan(Instant::now()) && !state.scan_active {
             if let Err(error) = self.start(state).await {
@@ -503,6 +511,7 @@ impl RadioCoordinator {
         state.scan_requested = requested;
         let result: Result<()> = async {
             if requested {
+                self.shutdown.check_active()?;
                 ensure!(
                     !state.failed,
                     "Bluetooth radio coordination is failed closed"
@@ -559,6 +568,7 @@ pub struct Bluetooth {
     scanning: Mutex<()>,
     server: Mutex<ProfileHandle>,
     journal: Arc<StateJournal>,
+    shutdown: Arc<Shutdown>,
 }
 
 impl std::fmt::Debug for Bluetooth {
@@ -571,11 +581,12 @@ impl std::fmt::Debug for Bluetooth {
 }
 
 impl Bluetooth {
-    pub async fn new(
+    pub(crate) async fn new(
         endpoint_id: [u8; 4],
         name: String,
         visibility: watch::Receiver<Visibility>,
         events: broadcast::Sender<ChannelMessage>,
+        shutdown: Arc<Shutdown>,
     ) -> Result<Self> {
         ensure!(
             endpoint_id.iter().all(u8::is_ascii_alphanumeric),
@@ -583,27 +594,44 @@ impl Bluetooth {
         );
         let endpoint_info = encode_endpoint_info(&name)?;
         let encoded_name = encode_classic_name(endpoint_id, &endpoint_info)?;
-        let session = timeout(OPERATION_TIMEOUT, Session::new())
-            .await
-            .context("opening BlueZ session timed out")??;
-        let adapter = timeout(OPERATION_TIMEOUT, session.default_adapter())
-            .await
-            .context("finding Bluetooth adapter timed out")??;
-        let local_address = adapter.address().await?;
+        shutdown.check_active()?;
+        // One startup deadline, not a new 20s allowance for every D-Bus stage.
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let (session, adapter, local_address) = tokio::select! {
+            biased;
+            _ = shutdown.token.cancelled() => return Err(StartupCancelled.into()),
+            result = tokio::time::timeout_at(deadline, async {
+                let session = Session::new().await?;
+                let adapter = session.default_adapter().await?;
+                let address = adapter.address().await?;
+                Ok::<_, anyhow::Error>((session, adapter, address))
+            }) => result.context("opening Bluetooth adapter timed out")??,
+        };
         let journal = Arc::new(StateJournal::open(local_address)?);
-        timeout(OPERATION_TIMEOUT, journal.recover(&adapter))
-            .await
-            .context("recovering Bluetooth adapter settings timed out")??;
-        ensure!(
-            adapter.is_powered().await?,
-            "Bluetooth adapter is powered off; enable it explicitly"
-        );
-        let radio = RadioCoordinator::new(adapter.clone()).await?;
-        // BlueZ rejects registering the same UUID twice, even for opposite
-        // roles. Keep exactly one server registration for the engine lifetime.
-        let server = timeout(OPERATION_TIMEOUT, session.register_profile(profile()))
-            .await
-            .context("registering NearbySharing RFCOMM profile timed out")??;
+        // Recovery only restores previous values. Drain an in-flight reply
+        // within the shared work allowance instead of renewing per-call timers.
+        // An expired/unconfirmed restore keeps its durable checkpoint.
+        shutdown.work(async {
+            tokio::time::timeout_at(deadline, journal.recover(&adapter))
+                .await
+                .context("recovering Bluetooth adapter settings timed out")?
+        }).await?;
+        shutdown.check_active()?;
+        let (radio, server) = tokio::select! {
+            biased;
+            _ = shutdown.token.cancelled() => return Err(StartupCancelled.into()),
+            result = tokio::time::timeout_at(deadline, async {
+                ensure!(adapter.is_powered().await?,
+                    "Bluetooth adapter is powered off; enable it explicitly");
+                let radio = RadioCoordinator::new(adapter.clone(), shutdown.clone()).await?;
+                shutdown.check_active()?;
+                // Exactly one owned server profile. A canceled constructor
+                // drops its private session/handle, never publishes a backend.
+                let server = session.register_profile(profile()).await?;
+                Ok::<_, anyhow::Error>((radio, server))
+            }) => result.context("initializing Bluetooth transport timed out")??,
+        };
+        shutdown.check_active()?;
         Ok(Self {
             local_address,
             adapter,
@@ -617,6 +645,7 @@ impl Bluetooth {
             running: Mutex::new(()),
             scanning: Mutex::new(()),
             journal,
+            shutdown,
         })
     }
 
@@ -644,28 +673,32 @@ impl Bluetooth {
             .server
             .try_lock()
             .context("Bluetooth RFCOMM callback dispatcher already running")?;
-        let mut adapter_events = discovery::signals(&self.radio.bus, &self.radio.owner, Some(&self.radio.path)).await?;
+        ensure!(!ctk.is_cancelled(), "Bluetooth server startup canceled");
+        let mut adapter_events = tokio::select! {
+            biased;
+            _ = ctk.cancelled() => return Ok(()),
+            result = discovery::signals(&self.radio.bus, &self.radio.owner, Some(&self.radio.path)) => result?,
+        };
+        if ctk.is_cancelled() {
+            return Ok(());
+        }
         // Radio transitions can wait for another peer's GATT cleanup. A
-        // single lifetime task owns announcements so those waits never stall
-        // the persistent Profile1 callback dispatcher or established sockets.
+        // single owned lifetime future is polled alongside the Profile1 callback
+        // dispatcher, so serialized radio waits never stall callback admission.
         let announcements_ctk = ctk.child_token();
-        let mut announcements_task =
-            tokio::spawn(self.clone().run_announcements(announcements_ctk.clone()));
+        let mut announcements = std::pin::pin!(
+            self.clone().run_announcements(announcements_ctk.clone())
+        );
         let mut announcements_finished = false;
         self.availability(true);
         let mut owner_health = tokio::time::interval(Duration::from_secs(5));
         owner_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let outcome: Result<()> = async {
+        let mut dispatcher = std::pin::pin!(self.shutdown.work(async {
             loop {
                 if ctk.is_cancelled() { break; }
                 tokio::select! {
                     biased;
                     _ = ctk.cancelled() => break,
-                    result = &mut announcements_task => {
-                        announcements_finished = true;
-                        result.context("Bluetooth announcements task failed")??;
-                        break;
-                    }
                     changed = visibility.changed() => {
                         changed.context("Bluetooth visibility owner closed")?;
                     }
@@ -703,14 +736,18 @@ impl Bluetooth {
                 }
             }
             Ok(())
-        }.await;
+        }));
+        let outcome = tokio::select! {
+            result = &mut announcements => {
+                announcements_finished = true;
+                result
+            }
+            result = &mut dispatcher => result,
+        };
         self.availability(false);
         announcements_ctk.cancel();
         if !announcements_finished {
-            if let Err(error) = announcements_task
-                .await
-                .context("Bluetooth announcements task failed")?
-            {
+            if let Err(error) = announcements.await {
                 return Err(error.context(format!(
                     "Bluetooth announcements cleanup failed; server result: {outcome:?}"
                 )));
@@ -731,9 +768,13 @@ impl Bluetooth {
             .arg(0, "org.bluez.Device1")?
             .build();
         let mut connections =
-            zbus::MessageStream::for_match_rule(rule, &self.radio.bus, None).await?;
+            tokio::select! {
+                biased;
+                _ = ctk.cancelled() => return Ok(()),
+                result = zbus::MessageStream::for_match_rule(rule, &self.radio.bus, None) => result?,
+            };
         let mut visible: Option<Announcements> = None;
-        let outcome: Result<()> = async {
+        let outcome: Result<()> = self.shutdown.work(async {
             loop {
                 if ctk.is_cancelled() { break; }
                 let requested = *visibility.borrow_and_update() != Visibility::Invisible;
@@ -746,11 +787,23 @@ impl Bluetooth {
                     state.le_connected
                 };
                 if requested && visible.is_none() && !reading {
-                    visible = Some(self.announce(&ctk).await?);
+                    // Ownership outlives the cancel-bounded work future,
+                    // including partially completed Classic/BLE setup.
+                    visible = Some(Announcements {
+                        adapter: self.adapter.clone(),
+                        radio: self.radio.clone(),
+                        settings: None,
+                        retain_journal: false,
+                        ble: None,
+                        journal: self.journal.clone(),
+                        shutdown: self.shutdown.clone(),
+                    });
+                    self.announce(visible.as_mut().expect("announcement owner"), &ctk).await?;
                 } else if !requested {
-                    if let Some(mut announcements) = visible.take() {
-                        announcements.restore().await?;
+                    if let Some(announcements) = visible.as_mut() {
+                        self.shutdown.finish(self.shutdown.settings_reserve(), announcements.restore(false)).await?;
                     }
+                    visible = None;
                 }
                 let window = *schedule.borrow_and_update();
                 tokio::select! {
@@ -804,16 +857,17 @@ impl Bluetooth {
                 }
             }
             Ok(())
-        }.await;
-        // No operation is aborted mid-D-Bus call. Cancellation reaches this
-        // awaited restoration, with discovery restart disabled on shutdown.
+        }).await;
+        let uncertain = outcome.as_ref().err()
+            .is_some_and(|error| error.downcast_ref::<ShutdownExpired>().is_some());
         if let Some(mut announcements) = visible {
-            if ctk.is_cancelled() {
-                self.radio.state.lock().await.scan_requested = false;
-            }
-            if let Err(error) = announcements.restore().await {
+            announcements.retain_journal |= uncertain;
+            let cleanup = self.shutdown.finish(
+                self.shutdown.settings_reserve(), announcements.restore(ctk.is_cancelled()),
+            ).await;
+            if let Err(error) = cleanup {
                 return Err(error.context(format!(
-                    "Bluetooth restoration failed; announcement result: {outcome:?}"
+                    "Bluetooth restoration not confirmed; durable journal retained; announcement result: {outcome:?}"
                 )));
             }
         }
@@ -855,13 +909,15 @@ impl Bluetooth {
         self: Arc<Self>,
         sender: broadcast::Sender<EndpointInfo>,
         ctk: CancellationToken,
+        shutdown: Arc<Shutdown>,
     ) -> Result<()> {
         let _scanning = self
             .scanning
             .try_lock()
             .context("Bluetooth discovery already running")?;
         let mut records = DiscoveryRecords::default();
-        let outcome: Result<()> = async {
+        ensure!(!ctk.is_cancelled(), "Bluetooth discovery startup canceled");
+        let outcome: Result<()> = shutdown.work(async {
             // One bounded subscription, not one BlueR receiver per MAC. BlueR
             // retains closed per-device subscriptions until another event.
             let mut events = discovery::signals(&self.radio.bus, &self.radio.owner, None).await?;
@@ -914,9 +970,18 @@ impl Bluetooth {
                 records.update(index, observation, evidence, observed, &sender);
             }
             Ok(())
-        }.await;
+        }).await;
         records.clear(&sender);
-        let cleanup = self.radio.set_scanning(false).await;
+        // Scanner teardown cannot consume the settings-restoration reserve.
+        let cleanup = shutdown.finish(shutdown.radio_reserve(), self.radio.set_scanning(false)).await;
+        if shutdown.token.is_cancelled() {
+            if let Err(error) = &cleanup {
+                shutdown.unconfirmed(error);
+            }
+            if let Err(error) = &outcome {
+                shutdown.unconfirmed(error);
+            }
+        }
         match cleanup {
             Ok(()) => outcome,
             Err(error) => Err(error.context(format!(
@@ -1067,7 +1132,7 @@ impl Bluetooth {
             result = timeout(BLE_GATT_READ_TIMEOUT, fetch) =>
                 result.context("Nearby GATT discovery timed out").and_then(|value| value),
         };
-        // Neither cancellation nor timeout drops an armed connection guard:
+        // A normal read cancellation/timeout awaits the armed connection guard:
         // Disconnect and its Connected=false confirmation finish under the
         // controller lock before any scanner resume or AD transition.
         if let Err(error) = connection.close().await {
@@ -1081,7 +1146,7 @@ impl Bluetooth {
         result
     }
 
-    async fn announce(&self, ctk: &CancellationToken) -> Result<Announcements> {
+    async fn announce(&self, announcements: &mut Announcements, ctk: &CancellationToken) -> Result<()> {
         let mut radio = self.radio.pause().await?;
         let settings: Result<OwnedAdapterSettings> = async {
             Ok(OwnedAdapterSettings {
@@ -1113,36 +1178,35 @@ impl Bluetooth {
                 return Err(error);
             }
         };
-        let mut announcements = Announcements {
-            adapter: self.adapter.clone(),
-            radio: self.radio.clone(),
-            settings: None,
-            restore_on_drop: true,
-            ble: None,
-            journal: self.journal.clone(),
-        };
+        if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
         let result: Result<()> = timeout(OPERATION_TIMEOUT, async {
             // Publish ownership before each individual D-Bus call: cancellation
             // of its reply does not prove BlueZ left the property unchanged.
             self.journal.record(&settings)?;
             announcements.settings = Some(settings);
+            announcements.retain_journal = true;
             info!("Quick Share visibility temporarily encodes the Bluetooth adapter Alias; it will be restored when hidden");
             self.adapter.set_alias(self.encoded_name.clone()).await?;
+            announcements.retain_journal = false;
+            if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
             let settings = announcements.settings.as_mut().context("missing Bluetooth ownership")?;
             settings.timeout.pending = true;
             self.journal.save(settings)?;
+            announcements.retain_journal = true;
             self.adapter.set_discoverable_timeout(0).await?;
+            announcements.retain_journal = false;
+            if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
             settings.discoverable.pending = true;
             self.journal.save(settings)?;
+            announcements.retain_journal = true;
             self.adapter.set_discoverable(true).await?;
+            announcements.retain_journal = false;
             Ok(())
         }).await.context("Bluetooth Classic announcement setup timed out").and_then(|result| result);
         if let Err(error) = result {
-            announcements.restore_on_drop = false;
-            announcements
-                .restore_paused(&mut radio)
-                .await
-                .context(format!("restoring after announcement error: {error:#}"))?;
+            if let Err(cleanup) = announcements.restore_paused(&mut radio).await {
+                return Err(cleanup.context(format!("restoring after announcement error: {error:#}")));
+            }
             if ctk.is_cancelled() {
                 radio.scan_requested = false;
             }
@@ -1152,16 +1216,16 @@ impl Bluetooth {
         // BLE is independent of the valid Classic name/profile. In particular,
         // neither a GATT registration error nor an advertising timeout hides
         // Classic or terminates the RFCOMM callback dispatcher.
-        match self.announce_ble(ctk, &mut radio).await {
-            Ok(ble) => {
-                announcements.ble = Some(ble);
+        if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
+        announcements.ble = Some(self.ble_announcements()?);
+        match self.announce_ble(announcements.ble.as_mut().expect("BLE announcement owner"), ctk, &mut radio).await {
+            Ok(()) => {
                 self.radio.set_window(&mut radio, Some(BleRoleWindow::new(
                     BleRole::Advertising, Instant::now(),
                 )));
                 info!("Nearby BLE legacy discovery registered: {BLE_LEGACY_AD_LEN}/31 advertising bytes, read-only GATT slot; transfers use Classic RFCOMM");
             }
             Err(error) if radio.failed => {
-                announcements.restore_on_drop = false;
                 return Err(error.context("Bluetooth radio failed closed during BLE cleanup; owned adapter journal retained"));
             }
             Err(error) => warn!("Nearby BLE discovery unavailable (requires {BLE_LEGACY_AD_LEN} legacy advertising bytes and a read-only GATT server); Classic discovery/RFCOMM remain active: {error:#}"),
@@ -1170,28 +1234,18 @@ impl Bluetooth {
             radio.scan_requested = false;
         }
         if let Err(error) = self.radio.resume(&mut radio).await {
-            announcements.restore_on_drop = false;
             return Err(error.context("Bluetooth radio failed closed while resuming scanner; owned adapter journal retained"));
         }
-        Ok(announcements)
+        Ok(())
     }
 
-    async fn announce_ble(
-        &self,
-        ctk: &CancellationToken,
-        state: &mut RadioState,
-    ) -> Result<BleAnnouncements> {
-        let data =
-            encode_ble_service_data(self.endpoint_id, &self.endpoint_info, self.local_address)?;
-        let header = encode_ble_legacy_header(&data);
+    fn ble_announcements(&self) -> Result<BleAnnouncements> {
         let root = format!("/org/omarchy/QuickShare/ble/{}", Uuid::new_v4().as_simple());
-        let mut announcements = BleAnnouncements {
+        Ok(BleAnnouncements {
             radio: self.radio.clone(),
             available: Arc::new(AtomicBool::new(true)),
             application: zbus::zvariant::OwnedObjectPath::try_from(format!("{root}/gatt"))?,
-            advertisement: zbus::zvariant::OwnedObjectPath::try_from(format!(
-                "{root}/advertisement"
-            ))?,
+            advertisement: zbus::zvariant::OwnedObjectPath::try_from(format!("{root}/advertisement"))?,
             service: zbus::zvariant::OwnedObjectPath::try_from(format!("{root}/gatt/service0"))?,
             slot: zbus::zvariant::OwnedObjectPath::try_from(format!("{root}/gatt/service0/char0"))?,
             application_registered: false,
@@ -1200,7 +1254,19 @@ impl Bluetooth {
             advertisement_exported: false,
             service_exported: false,
             slot_exported: false,
-        };
+        })
+    }
+
+    async fn announce_ble(
+        &self,
+        announcements: &mut BleAnnouncements,
+        ctk: &CancellationToken,
+        state: &mut RadioState,
+    ) -> Result<()> {
+        let data =
+            encode_ble_service_data(self.endpoint_id, &self.endpoint_info, self.local_address)?;
+        let header = encode_ble_legacy_header(&data);
+        if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
         let result: Result<()> = async {
             let server = self.radio.bus.object_server();
             server
@@ -1235,7 +1301,7 @@ impl Bluetooth {
                 .await?;
             announcements.advertisement_exported = true;
             let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-            ensure!(!ctk.is_cancelled(), "Bluetooth announcement setup canceled");
+            if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
             announcements.application_registered = true;
             bluez_call(
                 &self.radio.bus,
@@ -1246,7 +1312,7 @@ impl Bluetooth {
                 &(&announcements.application, &options),
             )
             .await?;
-            ensure!(!ctk.is_cancelled(), "Bluetooth announcement setup canceled");
+            if ctk.is_cancelled() { return Err(StartupCancelled.into()); }
             announcements.publish_advertisement(state).await?;
             Ok(())
         }
@@ -1260,7 +1326,7 @@ impl Bluetooth {
             }
             return Err(error);
         }
-        Ok(announcements)
+        Ok(())
     }
 }
 
@@ -2027,6 +2093,7 @@ impl BleAnnouncements {
             "Nearby advertisement was unexpectedly released; no automatic re-registration"
         );
         let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+        self.radio.shutdown.check_active()?;
         self.advertisement_registered = true;
         state.advertisement_active = true;
         // The same exported object can be reused after confirmed Unregister:
@@ -2110,8 +2177,8 @@ impl BleAnnouncements {
 
 impl Drop for BleAnnouncements {
     fn drop(&mut self) {
-        // Only an abnormal task abort reaches Drop with owned registrations.
-        // Normal visibility, cancellation and timeout paths await close().
+        // Expired or failed cleanup may retain registrations. Disable metadata
+        // synchronously; never launch untracked D-Bus transitions from Drop.
         self.available.store(false, Ordering::Release);
     }
 }
@@ -2120,21 +2187,49 @@ struct Announcements {
     adapter: Adapter,
     radio: Arc<RadioCoordinator>,
     settings: Option<OwnedAdapterSettings>,
-    restore_on_drop: bool,
+    retain_journal: bool,
     ble: Option<BleAnnouncements>,
     journal: Arc<StateJournal>,
+    shutdown: Arc<Shutdown>,
 }
 
 impl Announcements {
-    async fn restore(&mut self) -> Result<()> {
-        self.restore_on_drop = false;
+    async fn restore(&mut self, stopping: bool) -> Result<()> {
         if let Some(ble) = &self.ble {
             ble.available.store(false, Ordering::Release);
         }
         let radio = self.radio.clone();
-        let mut state = radio.pause().await?;
-        self.restore_paused(&mut state).await?;
-        radio.resume(&mut state).await
+        // BLE/scanner cleanup ends at 9s; properties may use the remaining
+        // four seconds before the 13s cleanup cutoff. Failure never skips them.
+        let radio_result = self.shutdown.finish(self.shutdown.radio_reserve(), async {
+            let mut state = radio.pause().await?;
+            if stopping {
+                state.scan_requested = false;
+            }
+            if let Some(ble) = self.ble.as_mut() {
+                if let Err(error) = ble.close(&mut state).await {
+                    state.failed = true;
+                    return Err(error);
+                }
+                self.ble = None;
+            }
+            radio.set_window(&mut state, None);
+            radio.resume(&mut state).await
+        }).await;
+        let settings_result = if let Some(settings) = self.settings.as_mut() {
+            self.shutdown.finish(self.shutdown.settings_reserve(),
+                self.journal.restore(&self.adapter, settings, self.retain_journal),
+            ).await
+        } else {
+            Ok(())
+        };
+        match (radio_result, settings_result) {
+            (Ok(()), Ok(())) => {
+                self.settings = None;
+                Ok(())
+            }
+            (radio, settings) => bail!("Bluetooth cleanup: radio={radio:?}; settings={settings:?}"),
+        }
     }
 
     async fn advance_role(
@@ -2208,7 +2303,7 @@ impl Announcements {
         }
         self.radio.set_window(state, None);
         if let Some(settings) = self.settings.as_mut() {
-            self.journal.restore(&self.adapter, settings).await?;
+            self.journal.restore(&self.adapter, settings, self.retain_journal).await?;
             self.settings = None;
         }
         Ok(())
@@ -2220,39 +2315,45 @@ impl Drop for Announcements {
         if let Some(ble) = &self.ble {
             ble.available.store(false, Ordering::Release);
         }
-        if !self.restore_on_drop || (self.settings.is_none() && self.ble.is_none()) {
-            return;
+        if self.settings.is_some() || self.ble.is_some() {
+            // Never spawn restoration outside the engine's task/deadline owner.
+            // The record was fsynced before mutation and is deliberately kept.
+            warn!("Bluetooth announcements dropped without confirmed cleanup; durable journal retained");
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            error!("Bluetooth restoration requires the Tokio runtime to remain alive");
-            return;
-        };
-        let mut restoration = Announcements {
-            adapter: self.adapter.clone(),
-            radio: self.radio.clone(),
-            settings: self.settings.take(),
-            // Disarm before spawning, including if the future is canceled or
-            // BlueZ is gone. The durable journal remains for the next startup.
-            restore_on_drop: false,
-            ble: self.ble.take(),
-            journal: self.journal.clone(),
-        };
-        runtime.spawn(async move {
-            if let Err(error) = restoration.restore().await {
-                error!("Bluetooth shutdown restoration failed: {error}");
-            }
-        });
     }
 }
 
 // The permanent lock has a different inode from the removable state record.
-// It is held for the backend lifetime, including asynchronous Drop restoration.
+// It is held for the entire owned backend lifetime. Drop never starts another
+// owner or asynchronous restoration after the engine's shutdown deadline.
 // Otherwise removing a locked journal would allow a second process to acquire
 // a different inode and race the adapter's global Alias.
 struct StateJournal {
     path: PathBuf,
     address: Address,
     _lock: File,
+}
+
+// The journal's real restoration path is shared with deterministic adapters in
+// tests; no mock decisions or separate recovery implementation.
+trait AdapterSettings: Sync {
+    fn address(&self) -> impl Future<Output = Result<Address>> + Send;
+    fn alias(&self) -> impl Future<Output = Result<String>> + Send;
+    fn is_discoverable(&self) -> impl Future<Output = Result<bool>> + Send;
+    fn discoverable_timeout(&self) -> impl Future<Output = Result<u32>> + Send;
+    fn set_alias(&self, value: String) -> impl Future<Output = Result<()>> + Send;
+    fn set_discoverable(&self, value: bool) -> impl Future<Output = Result<()>> + Send;
+    fn set_discoverable_timeout(&self, value: u32) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl AdapterSettings for Adapter {
+    async fn address(&self) -> Result<Address> { Ok(Adapter::address(self).await?) }
+    async fn alias(&self) -> Result<String> { Ok(Adapter::alias(self).await?) }
+    async fn is_discoverable(&self) -> Result<bool> { Ok(Adapter::is_discoverable(self).await?) }
+    async fn discoverable_timeout(&self) -> Result<u32> { Ok(Adapter::discoverable_timeout(self).await?) }
+    async fn set_alias(&self, value: String) -> Result<()> { Ok(Adapter::set_alias(self, value).await?) }
+    async fn set_discoverable(&self, value: bool) -> Result<()> { Ok(Adapter::set_discoverable(self, value).await?) }
+    async fn set_discoverable_timeout(&self, value: u32) -> Result<()> { Ok(Adapter::set_discoverable_timeout(self, value).await?) }
 }
 
 impl StateJournal {
@@ -2263,11 +2364,15 @@ impl StateJournal {
             .unwrap_or_else(|| base.data_local_dir())
             .join("rquickshare")
             .join("bluetooth");
+        Self::in_directory(&directory, address)
+    }
+
+    fn in_directory(directory: &Path, address: Address) -> Result<Self> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&directory)?;
-        let metadata = std::fs::symlink_metadata(&directory)?;
+            .create(directory)?;
+        let metadata = std::fs::symlink_metadata(directory)?;
         ensure!(
             metadata.is_dir()
                 && metadata.uid() == unsafe { libc::geteuid() }
@@ -2363,7 +2468,7 @@ impl StateJournal {
         Ok(())
     }
 
-    async fn recover(&self, adapter: &Adapter) -> Result<()> {
+    async fn recover(&self, adapter: &impl AdapterSettings) -> Result<()> {
         let file = match Self::open_private(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2377,10 +2482,10 @@ impl StateJournal {
             "Bluetooth journal adapter mismatch"
         );
         let mut settings = OwnedAdapterSettings::decode(&text, self.address)?;
-        self.restore(adapter, &mut settings).await
+        self.restore(adapter, &mut settings, false).await
     }
 
-    async fn restore(&self, adapter: &Adapter, settings: &mut OwnedAdapterSettings) -> Result<()> {
+    async fn restore(&self, adapter: &impl AdapterSettings, settings: &mut OwnedAdapterSettings, retain: bool) -> Result<()> {
         let mut errors = Vec::new();
         // Exposure and name are independent. A rename must never prevent
         // recovery of service-owned Discoverable=true / Timeout=0.
@@ -2392,10 +2497,12 @@ impl StateJournal {
                         .set_discoverable(settings.discoverable.previous)
                         .await?;
                 }
-                settings.discoverable.pending = false;
-                if let Err(error) = self.save(settings) {
-                    settings.discoverable.pending = true;
-                    return Err(error);
+                if !retain {
+                    settings.discoverable.pending = false;
+                    if let Err(error) = self.save(settings) {
+                        settings.discoverable.pending = true;
+                        return Err(error);
+                    }
                 }
                 Ok(())
             }
@@ -2412,10 +2519,12 @@ impl StateJournal {
                         .set_discoverable_timeout(settings.timeout.previous)
                         .await?;
                 }
-                settings.timeout.pending = false;
-                if let Err(error) = self.save(settings) {
-                    settings.timeout.pending = true;
-                    return Err(error);
+                if !retain {
+                    settings.timeout.pending = false;
+                    if let Err(error) = self.save(settings) {
+                        settings.timeout.pending = true;
+                        return Err(error);
+                    }
                 }
                 Ok(())
             }
@@ -2430,10 +2539,12 @@ impl StateJournal {
                 if settings.alias.decision(&current) == RestoreDecision::Restore {
                     adapter.set_alias(settings.alias.previous.clone()).await?;
                 }
-                settings.alias.pending = false;
-                if let Err(error) = self.save(settings) {
-                    settings.alias.pending = true;
-                    return Err(error);
+                if !retain {
+                    settings.alias.pending = false;
+                    if let Err(error) = self.save(settings) {
+                        settings.alias.pending = true;
+                        return Err(error);
+                    }
                 }
                 Ok(())
             }
@@ -2447,6 +2558,8 @@ impl StateJournal {
             "Bluetooth restoration: {}",
             errors.join("; ")
         );
+        ensure!(!retain,
+            "Bluetooth setup completion was not confirmed; recovery journal retained");
         self.clear()
             .context("clearing restored Bluetooth state journal")?;
         Ok(())
@@ -2559,29 +2672,11 @@ impl GattDiscoveryConnection {
 
 impl Drop for GattDiscoveryConnection {
     fn drop(&mut self) {
-        if let Some(device) = self.device.take() {
-            // This is an abnormal task abort only, never normal cancellation
-            // or a timeout. Do not let its cleanup race scanner/AD commands.
-            let radio = self.radio.clone();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let mut state = radio.state.lock().await;
-                    state.failed = true;
-                    radio.paused.send_replace(true);
-                    if let Err(error) = radio.wait_discovering(false).await {
-                        error!("Aborted GATT task cannot safely clean up; radio failed closed: {error:#}");
-                        return;
-                    }
-                    let mut connection = GattDiscoveryConnection {
-                        device: Some(device), radio: radio.clone(),
-                    };
-                    if let Err(error) = connection.close().await {
-                        error!("Aborted GATT task cleanup failed; radio remains failed closed: {error:#}");
-                    }
-                });
-            } else {
-                error!("Aborted GATT cleanup requires the Tokio runtime to remain alive");
-            }
+        if self.device.take().is_some() {
+            // An expired budget cannot safely confirm ownership/disconnect.
+            // Never launch an untracked, late Device1.Disconnect.
+            self.radio.paused.send_replace(true);
+            error!("GATT cleanup was not confirmed; no asynchronous disconnect will be attempted");
         }
     }
 }
@@ -3765,5 +3860,359 @@ mod discovery_guard_tests {
         assert!(!links.has_classic_bearer(address).unwrap());
         links.count = MAX_CONTROLLER_CONNECTIONS as u16;
         assert!(links.has_classic_bearer(address).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::bluetooth_supervisor::{self, Pace, Start};
+    use std::sync::atomic::AtomicU64;
+
+    struct Fixture {
+        directory: PathBuf,
+        journal: Arc<StateJournal>,
+        applied_alias: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().join(format!("rqs-shutdown-{}", Uuid::new_v4()));
+            let journal = Arc::new(StateJournal::in_directory(
+                &directory, Address::new([1, 2, 3, 4, 5, 6]),
+            ).unwrap());
+            let applied_alias = encode_classic_name(
+                *b"AB12", &encode_endpoint_info("Pixel").unwrap(),
+            ).unwrap();
+            Self { directory, journal, applied_alias }
+        }
+
+        fn settings(&self) -> OwnedAdapterSettings {
+            OwnedAdapterSettings {
+                alias: OwnedProperty {
+                    previous: "Laptop".into(),
+                    applied: self.applied_alias.clone(),
+                    pending: true,
+                },
+                discoverable: OwnedProperty { previous: false, applied: true, pending: true },
+                timeout: OwnedProperty { previous: 120, applied: 0, pending: true },
+            }
+        }
+
+        fn pending(&self) -> OwnedAdapterSettings {
+            OwnedAdapterSettings::decode(
+                &std::fs::read_to_string(&self.journal.path).unwrap(), self.journal.address,
+            ).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); }
+    }
+
+    struct Values {
+        alias: String,
+        discoverable: bool,
+        timeout: u32,
+    }
+
+    struct TestAdapter {
+        address: Address,
+        values: std::sync::Mutex<Values>,
+        hang: std::sync::Mutex<Option<&'static str>>,
+        delay_ms: AtomicU64,
+        stage: watch::Sender<&'static str>,
+    }
+
+    impl TestAdapter {
+        fn new(fixture: &Fixture) -> Arc<Self> {
+            let settings = fixture.settings();
+            Arc::new(Self {
+                address: fixture.journal.address,
+                values: std::sync::Mutex::new(Values {
+                    alias: settings.alias.applied,
+                    discoverable: true,
+                    timeout: 0,
+                }),
+                hang: std::sync::Mutex::new(None),
+                delay_ms: AtomicU64::new(0),
+                stage: watch::channel("").0,
+            })
+        }
+
+        async fn reply(&self, property: &'static str) -> Result<()> {
+            self.stage.send_replace(property);
+            let hang = *self.hang.lock().unwrap();
+            if hang == Some(property) {
+                // BlueZ applied the mutation, but never confirmed the reply.
+                std::future::pending::<()>().await;
+            }
+            let delay = self.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            Ok(())
+        }
+
+        fn restored(&self) -> bool {
+            let values = self.values.lock().unwrap();
+            values.alias == "Laptop" && !values.discoverable && values.timeout == 120
+        }
+    }
+
+    impl AdapterSettings for TestAdapter {
+        async fn address(&self) -> Result<Address> { Ok(self.address) }
+        async fn alias(&self) -> Result<String> { Ok(self.values.lock().unwrap().alias.clone()) }
+        async fn is_discoverable(&self) -> Result<bool> { Ok(self.values.lock().unwrap().discoverable) }
+        async fn discoverable_timeout(&self) -> Result<u32> { Ok(self.values.lock().unwrap().timeout) }
+        async fn set_alias(&self, value: String) -> Result<()> {
+            self.values.lock().unwrap().alias = value;
+            self.reply("Alias").await
+        }
+        async fn set_discoverable(&self, value: bool) -> Result<()> {
+            self.values.lock().unwrap().discoverable = value;
+            self.reply("Discoverable").await
+        }
+        async fn set_discoverable_timeout(&self, value: u32) -> Result<()> {
+            self.values.lock().unwrap().timeout = value;
+            self.reply("DiscoverableTimeout").await
+        }
+    }
+
+    fn budget(total: u64, work: u64) -> Arc<Shutdown> {
+        Arc::new(Shutdown {
+            token: CancellationToken::new(),
+            deadline: std::sync::OnceLock::new(),
+            total: Duration::from_millis(total),
+            restore: Duration::from_millis(total - work),
+            failures: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn stage(receiver: &mut watch::Receiver<&'static str>, wanted: &str) {
+        timeout(Duration::from_millis(500), async {
+            loop {
+                if *receiver.borrow_and_update() == wanted { break; }
+                receiver.changed().await.unwrap();
+            }
+        }).await.expect("the intended D-Bus stage was reached");
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancelled_constructor_never_opens_bluez() {
+        let shutdown = budget(80, 30);
+        shutdown.cancel();
+        let visibility = watch::channel(Visibility::Invisible).1;
+        let events = broadcast::channel(8).0;
+        let error = Bluetooth::new(*b"AB12", "Laptop".into(), visibility, events, shutdown)
+            .await.unwrap_err();
+        assert!(error.is::<StartupCancelled>());
+    }
+
+    #[tokio::test]
+    async fn shutdown_rebuild_drains_multistage_recovery_without_publishing() {
+        let fixture = Fixture::new();
+        fixture.journal.record(&fixture.settings()).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        adapter.delay_ms.store(5, Ordering::SeqCst);
+        let mut reached = adapter.stage.subscribe();
+        let shutdown = budget(100, 70);
+        let (slot, receiver) = watch::channel::<Option<Arc<()>>>(None);
+        let slot = Arc::new(slot);
+        let task = tokio::spawn(bluetooth_supervisor::supervise(
+            slot.clone(),
+            Start::Failed("adapter was unavailable".into()),
+            {
+                let journal = fixture.journal.clone();
+                let adapter = adapter.clone();
+                move |shutdown| {
+                    let journal = journal.clone();
+                    let adapter = adapter.clone();
+                    async move {
+                        shutdown.work(journal.recover(adapter.as_ref())).await?;
+                        shutdown.check_active()?;
+                        Ok(())
+                    }
+                }
+            },
+            |_| async { panic!("a canceled rebuilt backend ran") },
+            |_| {},
+            Pace { min: Duration::from_millis(1), ..Pace::DEFAULT },
+            shutdown.clone(),
+        ));
+        stage(&mut reached, "Discoverable").await;
+        shutdown.cancel();
+        timeout(Duration::from_millis(250), task).await.unwrap().unwrap();
+        assert!(adapter.restored(), "stop abandoned the remaining recovery stages");
+        assert!(!fixture.journal.path.exists(), "confirmed recovery was not cleared");
+        assert!(receiver.borrow().is_none());
+        assert!(!receiver.has_changed().unwrap(), "backend was briefly published after cancellation");
+        assert!(shutdown.failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_slow_rebuild_retains_unconfirmed_checkpoint_and_lock() {
+        let fixture = Fixture::new();
+        fixture.journal.record(&fixture.settings()).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        *adapter.hang.lock().unwrap() = Some("Alias");
+        let mut reached = adapter.stage.subscribe();
+        let shutdown = budget(80, 25);
+        let (slot, receiver) = watch::channel::<Option<Arc<()>>>(None);
+        let slot = Arc::new(slot);
+        let task = tokio::spawn(bluetooth_supervisor::supervise(
+            slot.clone(),
+            Start::Failed("adapter was unavailable".into()),
+            {
+                let journal = fixture.journal.clone();
+                let adapter = adapter.clone();
+                move |shutdown| {
+                    let journal = journal.clone();
+                    let adapter = adapter.clone();
+                    async move {
+                        shutdown.work(journal.recover(adapter.as_ref())).await?;
+                        shutdown.check_active()?;
+                        Ok(())
+                    }
+                }
+            },
+            |_| async { panic!("unconfirmed rebuilt backend ran") },
+            |_| {},
+            Pace { min: Duration::from_millis(1), ..Pace::DEFAULT },
+            shutdown.clone(),
+        ));
+        stage(&mut reached, "Alias").await;
+        shutdown.cancel();
+        timeout(Duration::from_millis(250), task).await.unwrap().unwrap();
+        let pending = fixture.pending();
+        assert!(!pending.discoverable.pending);
+        assert!(!pending.timeout.pending);
+        assert!(pending.alias.pending, "a mutation without a reply was checkpointed as restored");
+        assert!(StateJournal::in_directory(&fixture.directory, adapter.address).is_err(),
+            "an existing owner lost its exclusive lock");
+        assert!(receiver.borrow().is_none());
+        assert!(!receiver.has_changed().unwrap());
+        assert!(!shutdown.failures.lock().unwrap().is_empty(), "unconfirmed cleanup was hidden");
+        *adapter.hang.lock().unwrap() = None;
+        fixture.journal.recover(adapter.as_ref()).await.unwrap();
+        assert!(adapter.restored());
+        assert!(!fixture.journal.path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_task_drain_and_restoration_share_one_absolute_budget() {
+        let fixture = Fixture::new();
+        fixture.journal.record(&fixture.settings()).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        // Three individually responsive stages exceed the *total* allowance.
+        adapter.delay_ms.store(15, Ordering::SeqCst);
+        let shutdown = budget(35, 10);
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut engine = crate::RQS::default();
+        let mut tracker = tokio::task::JoinSet::new();
+        let (slot, _receiver) = watch::channel::<Option<Arc<()>>>(None);
+        tracker.spawn(bluetooth_supervisor::supervise(
+            Arc::new(slot),
+            Start::Running(()),
+            |_| async { panic!("rebuild after stop") },
+            {
+                let journal = fixture.journal.clone();
+                let adapter = adapter.clone();
+                let shutdown = shutdown.clone();
+                let ready = ready.clone();
+                move |_| {
+                    let journal = journal.clone();
+                    let adapter = adapter.clone();
+                    let shutdown = shutdown.clone();
+                    let ready = ready.clone();
+                    async move {
+                        ready.notify_one();
+                        shutdown.token.cancelled().await;
+                        shutdown.finish(Duration::ZERO, journal.recover(adapter.as_ref())).await
+                    }
+                }
+            },
+            |_| {},
+            Pace::DEFAULT,
+            shutdown.clone(),
+        ));
+        engine.tracker = Some(tracker);
+        engine.shutdown = Some(shutdown);
+        ready.notified().await;
+        let stopped = timeout(Duration::from_millis(250), engine.stop()).await
+            .expect("full engine stop renewed a per-stage deadline");
+        assert!(stopped.is_err(), "unconfirmed cleanup was reported as success");
+        assert!(fixture.pending().alias.pending);
+        adapter.delay_ms.store(0, Ordering::SeqCst);
+        fixture.journal.recover(adapter.as_ref()).await.unwrap();
+        assert!(adapter.restored());
+        assert!(!fixture.journal.path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_uncertain_setup_retains_intent_until_normal_restart_recovery() {
+        let fixture = Fixture::new();
+        let mut settings = fixture.settings();
+        fixture.journal.record(&settings).unwrap();
+        let before = std::fs::read(&fixture.journal.path).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        let error = fixture.journal.restore(adapter.as_ref(), &mut settings, true).await.unwrap_err();
+        assert!(error.to_string().contains("completion was not confirmed"));
+        assert!(adapter.restored());
+        assert_eq!(std::fs::read(&fixture.journal.path).unwrap(), before,
+            "uncertain late setup was incorrectly relinquished");
+        // A timed-out setup request can still apply after our compensation.
+        adapter.values.lock().unwrap().alias = settings.alias.applied.clone();
+        fixture.journal.recover(adapter.as_ref()).await.unwrap();
+        assert!(adapter.restored());
+        assert!(!fixture.journal.path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_normal_recovery_preserves_foreign_alias_and_clears_journal() {
+        let fixture = Fixture::new();
+        fixture.journal.record(&fixture.settings()).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        adapter.values.lock().unwrap().alias = "User rename".into();
+        fixture.journal.recover(adapter.as_ref()).await.unwrap();
+        let values = adapter.values.lock().unwrap();
+        assert_eq!(values.alias, "User rename");
+        assert!(!values.discoverable);
+        assert_eq!(values.timeout, 120);
+        assert!(!fixture.journal.path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_task_drain_confirms_recovery_within_budget() {
+        let fixture = Fixture::new();
+        fixture.journal.record(&fixture.settings()).unwrap();
+        let adapter = TestAdapter::new(&fixture);
+        adapter.delay_ms.store(2, Ordering::SeqCst);
+        let shutdown = budget(100, 30);
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut engine = crate::RQS::default();
+        let mut tracker = tokio::task::JoinSet::new();
+        tracker.spawn({
+            let journal = fixture.journal.clone();
+            let adapter = adapter.clone();
+            let shutdown = shutdown.clone();
+            let ready = ready.clone();
+            async move {
+                ready.notify_one();
+                shutdown.token.cancelled().await;
+                if let Err(error) = shutdown.finish(
+                    shutdown.settings_reserve(), journal.recover(adapter.as_ref()),
+                ).await {
+                    shutdown.unconfirmed(&error);
+                }
+            }
+        });
+        engine.shutdown = Some(shutdown);
+        engine.tracker = Some(tracker);
+        ready.notified().await;
+        timeout(Duration::from_millis(250), engine.stop()).await
+            .expect("confirmed cleanup did not drain").unwrap();
+        assert!(adapter.restored());
+        assert!(!fixture.journal.path.exists());
     }
 }

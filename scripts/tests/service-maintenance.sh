@@ -61,14 +61,31 @@ event_count() {
   printf '%s\n' "$count"
 }
 
+# Model only optional desktop-library boundaries; no host Python, Nautilus or
+# GObject code runs. The PATH shim must never stand in for system Python.
+prepare_nautilus() {
+  local stack=$1
+  printf '#!/bin/bash\nprintf "path-python\\n" >> "$CASE_DIR/events"\nexit "${PATH_PYTHON_STATUS:-0}"\n' > "$CASE_DIR/bin/python"
+  printf '#!/bin/bash\nprintf "system-python\\n" >> "$CASE_DIR/events"\nexit "${SYSTEM_PYTHON_STATUS:-0}"\n' > "$CASE_DIR/system-python"
+  printf '#!/bin/bash\nexit 0\n' > "$CASE_DIR/bin/nautilus"
+  : > "$CASE_DIR/libnautilus-python.so"
+  chmod +x "$CASE_DIR/bin/"{python,nautilus} "$CASE_DIR/system-python"
+  case $stack in
+    no-python) rm -- "$CASE_DIR/system-python" ;;
+    no-library) rm -- "$CASE_DIR/libnautilus-python.so" ;;
+    no-nautilus) rm -- "$CASE_DIR/bin/nautilus" ;;
+  esac
+}
+
 # The installer and terminal receipt wrapper are unmodified copies. Only the
 # host boundaries (systemd, package building/installing, and Nautilus dependency
 # probing) are fixtures. Everything, including ownership records and symlinks,
 # lives under a temporary HOME with spaces; no sudo or host service is touched.
 installer_case() {
   local name=$1 candidate=$2 runtime=$3 answer=$4 build_status=$5 package_status=$6 expected=$7
-  local expected_build=$8 expected_start=$9 active=${10:-inactive} installed=${11:-0.3.7} action=${12:-install}
-  local result state checkout command
+  local expected_build=$8 expected_start=$9 active=${10:-inactive} installed=${11:-0.3.9} action=${12:-install}
+  local stack=${13:-available} language=${14:-en} registration=${15:-absent}
+  local result state checkout command extension output
   CASE_NAME=$name
   CASE_DIR="$WORK/$name"
   mkdir -p "$CASE_DIR/bin" "$CASE_DIR/home with spaces"
@@ -76,12 +93,26 @@ installer_case() {
   mkdir -p "$checkout/scripts" "$checkout/packaging" "$checkout/.git"
   cp "$ROOT/scripts/"{install.sh,setup-service.sh,service-common.sh} "$checkout/scripts/"
   cp "$ROOT/packaging/"{omarchy-quickshare.service,system-binary.conf,local-binary.conf} "$checkout/packaging/"
-  printf '{"id":"macondo.quickshare","version":"0.3.7"}\n' > "$checkout/manifest.json"
+  printf '{"id":"macondo.quickshare","version":"0.3.9"}\n' > "$checkout/manifest.json"
   cat >> "$checkout/scripts/service-common.sh" <<'FIXTURE'
-# Test boundaries: isolated package path and unavailable desktop libraries.
+# Test boundaries: isolated package path and optional desktop libraries.
 SYSTEM_BINARY="$CASE_DIR/system-backend"
-check_nautilus() { :; }
+SYSTEM_PYTHON="$CASE_DIR/system-python"
+NAUTILUS_PYTHON_LIBRARY="$CASE_DIR/libnautilus-python.so"
+command() {
+  if [[ $* == '-v nautilus' ]]; then
+    [[ -x $CASE_DIR/bin/nautilus ]]
+  else
+    builtin command "$@"
+  fi
+}
 FIXTURE
+  prepare_nautilus "$stack"
+  extension="$CASE_DIR/data/nautilus-python/extensions/omarchy_quickshare.py"
+  if [[ $registration == owned ]]; then
+    mkdir -p "$(dirname "$extension")"
+    ln -s -- "$checkout/nautilus/omarchy_quickshare.py" "$extension"
+  fi
   cat > "$CASE_DIR/system-backend" <<'FIXTURE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -134,7 +165,7 @@ set -euo pipefail
 printf 'build\n' >> "$CASE_DIR/events"
 (( BUILD_STATUS == 0 )) || exit "$BUILD_STATUS"
 mkdir -p "$QUICKSHARE_PACKAGE_OUTPUT"
-printf 'isolated package artifact\n' > "$QUICKSHARE_PACKAGE_OUTPUT/omarchy-quickshare-0.3.7-1-x86_64.pkg.tar.zst"
+printf 'isolated package artifact\n' > "$QUICKSHARE_PACKAGE_OUTPUT/omarchy-quickshare-0.3.9-1-x86_64.pkg.tar.zst"
 FIXTURE
   for command in makepkg cargo rustc protoc pkg-config; do
     printf '#!/usr/bin/env bash\nexit 64\n' > "$CASE_DIR/bin/$command"
@@ -153,7 +184,8 @@ FIXTURE
   if printf '%s\n\n' "$answer" | env CASE_DIR="$CASE_DIR" HOME="$CASE_DIR/home with spaces" \
     XDG_CONFIG_HOME="$CASE_DIR/home with spaces/.config" XDG_DATA_HOME="$CASE_DIR/data" XDG_STATE_HOME="$CASE_DIR/state" \
     PATH="$CASE_DIR/bin:$PATH" BUILD_STATUS="$build_status" PACKAGE_STATUS="$package_status" INSTALLED_VERSION="$installed" \
-    bash "$checkout/scripts/setup-service.sh" "$action" en > "$CASE_DIR/output" 2>&1; then result=0; else result=$?; fi
+    SYSTEM_PYTHON_STATUS="$([[ $stack == no-gi ]] && printf 1 || printf 0)" PATH_PYTHON_STATUS=1 \
+    bash "$checkout/scripts/setup-service.sh" "$action" "$language" > "$CASE_DIR/output" 2>&1; then result=0; else result=$?; fi
   state="$CASE_DIR/state/omarchy-quickshare/service"
   assert "expected setup exit $expected, got $result (see $CASE_DIR/output)" test "$result" = "$expected"
   assert 'unexpected package build count' test "$(event_count build)" = "$expected_build"
@@ -161,7 +193,22 @@ FIXTURE
   if (( expected == 0 )); then
     assert 'missing installed receipt' jq -e '.action == "'"$action"'" and .outcome == "installed"' "$state/setup-result.json"
     assert 'successful setup left maintenance disabled' test ! -e "$state/disabled"
-    assert 'successful setup omitted Nautilus registration' test -L "$CASE_DIR/data/nautilus-python/extensions/omarchy_quickshare.py"
+    if [[ $stack == available ]]; then
+      assert 'successful setup omitted Nautilus registration' test -L "$extension"
+      assert 'registered Nautilus target changed' test "$(readlink "$extension")" = "$checkout/nautilus/omarchy_quickshare.py"
+      assert 'system interpreter was not probed' test "$(event_count system-python)" = 1
+    else
+      assert 'optional stack absence left a Nautilus registration' test ! -L "$extension"
+      output=$(<"$CASE_DIR/output")
+      if [[ $language == es ]]; then
+        assert 'missing Spanish panel guidance' test "${output#*Usa Elegir archivos…}" != "$output"
+        assert 'missing Spanish integration instructions' test "${output#*repite Instalar servicio o Actualizar servicio}" != "$output"
+      else
+        assert 'missing panel guidance' test "${output#*Use Choose files…}" != "$output"
+        assert 'missing integration instructions' test "${output#*run Install service or Update service again}" != "$output"
+      fi
+      assert 'missing optional package names' test "${output#*nautilus nautilus-python python python-gobject gtk4}" != "$output"
+    fi
     assert 'successful setup did not enable service' test "$(event_count enable)" = 1
   else
     assert 'failed setup claimed installed receipt' jq -e '.outcome == "failed"' "$state/setup-result.json"
@@ -187,30 +234,36 @@ FIXTURE
     assert 'cancelled/blocked setup stopped the existing service' test "$(event_count stop)" = 0
     assert 'cancelled/blocked setup changed maintenance marker' test ! -e "$state/disabled"
   fi
+  assert 'installer ran a PATH Python shim' test "$(event_count path-python)" = 0
   printf '%s: passed\n' "$name"
 }
 
-CURRENT='{"version":1,"backend_version":"0.3.7","transfers":[]}'
-installer_case install-old-upgrades 0.3.5 "$CURRENT" y 0 0 0 1 1
-installer_case repair-old-active-idle 0.3.5 "$CURRENT" y 0 0 0 1 1 active
-installer_case install-old-declined 0.3.5 "$CURRENT" n 0 0 1 0 0 active
-installer_case install-old-build-failure 0.3.5 "$CURRENT" y 23 0 1 1 0 active
-installer_case install-old-package-failure 0.3.5 "$CURRENT" y 0 24 1 1 0 active
-installer_case install-old-package-unchanged 0.3.5 "$CURRENT" y 0 0 1 1 0 inactive 0.3.5
-installer_case install-prerelease-upgrades 0.3.7-alpha "$CURRENT" y 0 0 0 1 1
-installer_case install-current-runtime-old 0.3.7 '{"version":1,"backend_version":"0.3.5"}' y 0 0 1 0 1
-installer_case install-current-runtime-missing 0.3.7 '{"version":1}' y 0 0 1 0 1
-installer_case install-current-runtime-prerelease 0.3.7 '{"version":1,"backend_version":"0.3.7-alpha"}' y 0 0 1 0 1
-installer_case install-current-runtime-malformed 0.3.7 '{"version":1,"backend_version":7}' y 0 0 1 0 1
-installer_case install-current-runtime-invalid-json 0.3.7 'not a snapshot' y 0 0 1 0 1
-installer_case install-current-runtime-wrong-api 0.3.7 '{"version":2,"backend_version":"0.3.7"}' y 0 0 1 0 1
-installer_case install-current-runtime-current 0.3.7 "$CURRENT" y 0 0 0 0 1
-installer_case update-old-active-transfer 0.3.5 "$CURRENT" y 0 0 1 0 0 transferring 0.3.7 update
+CURRENT='{"version":1,"backend_version":"0.3.9","transfers":[]}'
+installer_case install-old-upgrades 0.3.8 "$CURRENT" y 0 0 0 1 1
+installer_case repair-old-active-idle 0.3.8 "$CURRENT" y 0 0 0 1 1 active
+installer_case install-old-declined 0.3.8 "$CURRENT" n 0 0 1 0 0 active
+installer_case install-old-build-failure 0.3.8 "$CURRENT" y 23 0 1 1 0 active
+installer_case install-old-package-failure 0.3.8 "$CURRENT" y 0 24 1 1 0 active
+installer_case install-old-package-unchanged 0.3.8 "$CURRENT" y 0 0 1 1 0 inactive 0.3.8
+installer_case install-prerelease-upgrades 0.3.9-alpha "$CURRENT" y 0 0 0 1 1
+installer_case install-current-runtime-old 0.3.9 '{"version":1,"backend_version":"0.3.8"}' y 0 0 1 0 1
+installer_case install-current-runtime-missing 0.3.9 '{"version":1}' y 0 0 1 0 1
+installer_case install-current-runtime-prerelease 0.3.9 '{"version":1,"backend_version":"0.3.9-alpha"}' y 0 0 1 0 1
+installer_case install-current-runtime-malformed 0.3.9 '{"version":1,"backend_version":7}' y 0 0 1 0 1
+installer_case install-current-runtime-invalid-json 0.3.9 'not a snapshot' y 0 0 1 0 1
+installer_case install-current-runtime-wrong-api 0.3.9 '{"version":2,"backend_version":"0.3.9"}' y 0 0 1 0 1
+installer_case install-current-runtime-current 0.3.9 "$CURRENT" y 0 0 0 0 1
+installer_case update-old-active-transfer 0.3.8 "$CURRENT" y 0 0 1 0 0 transferring 0.3.9 update
+for stack in no-python no-nautilus no-library no-gi; do
+  installer_case "install-$stack" 0.3.9 "$CURRENT" y 0 0 0 0 1 inactive 0.3.9 install "$stack"
+  installer_case "update-$stack-cleans-owned-link" 0.3.8 "$CURRENT" y 0 0 0 1 1 inactive 0.3.9 update "$stack" es owned
+done
+installer_case update-with-nautilus 0.3.8 "$CURRENT" y 0 0 0 1 1 inactive 0.3.9 update available
 
 # Direct unit installation also gates the selected executable in both modes,
 # even if a caller bypasses the installer's package/source selection.
 for mode in package source; do
-  for version in 0.3.5 0.3.7-alpha malformed; do
+  for version in 0.3.8 0.3.9-alpha malformed; do
     CASE_NAME="candidate-$mode-$version"
     CASE_DIR="$WORK/$CASE_NAME"
     mkdir -p "$CASE_DIR/state"
@@ -229,7 +282,7 @@ for candidate in "$SYSTEM_BINARY" "$BINARY"; do
   if [[ $MODE == package && $candidate == "$SYSTEM_BINARY" || $MODE == source && $candidate == "$BINARY" ]]; then
     selected=$VERSION
   else
-    selected=0.3.7
+    selected=0.3.9
   fi
   printf '#!/usr/bin/env bash\nprintf "omarchy-quickshare %%s\\n" %q\n' "$selected" > "$candidate"
   chmod +x "$candidate"
@@ -245,45 +298,79 @@ CASE
   done
 done
 
-# check_nautilus must probe the system interpreter that nautilus-python embeds,
-# not whichever `python` (a mise/pyenv/asdf shim) is first on PATH. The PATH
-# python and the system interpreter are fixtures with independent outcomes.
+# The system probe is optional, but only the embedded system interpreter can
+# attest the full stack; a successful PATH Python must not hide missing GI.
 nautilus_case() {
-  local name=$1 path_status=$2 system_status=$3 expected=$4 result output
+  local name=$1 stack=$2 path_status=$3 system_status=$4 expected=$5 probed=$6 result
   CASE_NAME=$name
   CASE_DIR="$WORK/$name"
   mkdir -p "$CASE_DIR/bin"
-  printf '#!/usr/bin/env bash\nexit %s\n' "$path_status" > "$CASE_DIR/bin/python"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$CASE_DIR/bin/nautilus"
-  printf '#!/usr/bin/env bash\ntouch "$(dirname "${BASH_SOURCE[0]}")/system-probed"\nexit %s\n' "$system_status" > "$CASE_DIR/system-python"
-  : > "$CASE_DIR/libnautilus-python.so"
-  chmod +x "$CASE_DIR/bin/"* "$CASE_DIR/system-python"
+  : > "$CASE_DIR/events"
+  prepare_nautilus "$stack"
   if CASE_DIR="$CASE_DIR" COMMON="$ROOT/scripts/service-common.sh" PATH="$CASE_DIR/bin:$PATH" \
+    PATH_PYTHON_STATUS="$path_status" SYSTEM_PYTHON_STATUS="$system_status" \
     bash > "$CASE_DIR/output" 2>&1 <<'CASE'
 set -euo pipefail
 source "$COMMON"
 SYSTEM_PYTHON="$CASE_DIR/system-python"
 NAUTILUS_PYTHON_LIBRARY="$CASE_DIR/libnautilus-python.so"
+command() {
+  if [[ $* == '-v nautilus' ]]; then
+    [[ -x $CASE_DIR/bin/nautilus ]]
+  else
+    builtin command "$@"
+  fi
+}
 check_nautilus
 CASE
   then result=0; else result=$?; fi
-  assert "expected check exit $expected, got $result (see $CASE_DIR/output)" test "$result" = "$expected"
-  assert 'the system interpreter was never probed' test -e "$CASE_DIR/system-probed"
-  if (( expected != 0 )); then
-    output=$(<"$CASE_DIR/output")
-    [[ $output == *'Install nautilus, nautilus-python'* ]] || { printf '%s: failed for an unexpected reason: %s\n' "$name" "$output" >&2; exit 1; }
-  fi
+  assert "expected probe exit $expected, got $result" test "$result" = "$expected"
+  assert 'unexpected system interpreter probe count' test "$(event_count system-python)" = "$probed"
+  assert 'the PATH Python shim was used' test "$(event_count path-python)" = 0
+  assert 'optional probe leaked dependency errors' test ! -s "$CASE_DIR/output"
   printf '%s: passed\n' "$name"
 }
-nautilus_case nautilus-path-python-without-gi 1 0 0
-nautilus_case nautilus-system-python-without-gi 0 1 1
+nautilus_case nautilus-path-python-without-gi available 1 0 0 1
+nautilus_case nautilus-system-python-without-gi available 0 1 1 1
+nautilus_case nautilus-missing-python no-python 0 0 1 0
+nautilus_case nautilus-missing-loader no-library 0 0 1 0
+nautilus_case nautilus-missing-file-manager no-nautilus 0 0 1 0
+
+# Reconciliation removes only the exact plugin-owned link, even if dangling.
+# A foreign regular file or link is preserved, never replaced or deleted.
+for resource in absent owned foreign-file foreign-link; do
+  CASE_NAME="nautilus-cleanup-$resource"
+  CASE_DIR="$WORK/$CASE_NAME"
+  mkdir -p "$CASE_DIR/extensions"
+  CASE_DIR="$CASE_DIR" COMMON="$ROOT/scripts/service-common.sh" RESOURCE="$resource" bash <<'CASE'
+set -euo pipefail
+source "$COMMON"
+SYSTEM_PYTHON="$CASE_DIR/missing-python"
+NAUTILUS_EXTENSION="$CASE_DIR/extensions/action.py"
+NAUTILUS_TARGET="$CASE_DIR/removed-plugin/action.py"
+case $RESOURCE in
+  owned) ln -s -- "$NAUTILUS_TARGET" "$NAUTILUS_EXTENSION" ;;
+  foreign-file) printf 'foreign extension\n' > "$NAUTILUS_EXTENSION" ;;
+  foreign-link) ln -s -- "$CASE_DIR/other-plugin/action.py" "$NAUTILUS_EXTENSION" ;;
+esac
+register_nautilus
+[[ $NAUTILUS_REGISTERED == false ]]
+unregister_nautilus
+case $RESOURCE in
+  absent|owned) [[ ! -e $NAUTILUS_EXTENSION && ! -L $NAUTILUS_EXTENSION ]] ;;
+  foreign-file) [[ -f $NAUTILUS_EXTENSION && ! -L $NAUTILUS_EXTENSION && $(<"$NAUTILUS_EXTENSION") == 'foreign extension' ]] ;;
+  foreign-link) [[ -L $NAUTILUS_EXTENSION && $(readlink "$NAUTILUS_EXTENSION") == "$CASE_DIR/other-plugin/action.py" ]] ;;
+esac
+CASE
+  printf '%s: passed\n' "$CASE_NAME"
+done
 
 CASE_NAME=version-boundaries
 source "$ROOT/scripts/service-common.sh"
-for version in 0.3.7 0.3.8 0.3.10 0.4.0 0.10.0 1.0.0 10.0.0; do
+for version in 0.3.9 0.3.10 0.4.0 0.10.0 1.0.0 10.0.0; do
   assert "stable version $version was rejected" backend_version_supported "$version"
 done
-for version in '' 0.1.2 0.3.5 0.3.6 0.3.7-alpha 0.3.7+build 00.3.7 0.03.7 0.3.07 v0.3.7 '0.3.7 extra' $'0.3.7\n0.3.8'; do
+for version in '' 0.1.2 0.3.5 0.3.6 0.3.7 0.3.8 0.3.9-alpha 0.3.9+build 00.3.9 0.03.9 0.3.09 v0.3.9 '0.3.9 extra' $'0.3.9\n0.3.10'; do
   if backend_version_supported "$version"; then printf 'unsupported version accepted: %q\n' "$version" >&2; exit 1; fi
 done
 printf 'version-boundaries: passed\n'

@@ -32,7 +32,7 @@ if $REMOVE_PACKAGE; then
   sudo pacman -R -- omarchy-quickshare
   if package_installed; then fail 'Package removal did not complete; the service remains disabled.' 'La retirada del paquete no terminó; el servicio sigue desactivado.'; fi
 fi
-if [[ -L $NAUTILUS_EXTENSION && $(readlink "$NAUTILUS_EXTENSION") == "$NAUTILUS_TARGET" ]]; then rm -- "$NAUTILUS_EXTENSION"; fi
+unregister_nautilus
 if [[ -f $DROPIN ]]; then rm -- "$DROPIN"; fi
 if owned_file "$BINARY" "$STATE_DIR/binary.sha256"; then rm -- "$BINARY"; fi
 if [[ -f $BACKEND_DATA/.service-owned ]] && cmp -s "$BACKEND_DATA/.service-owned" <(printf 'omarchy-quickshare-service\n'); then rm -rf -- "$BACKEND_DATA"; fi

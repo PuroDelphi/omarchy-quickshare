@@ -18,8 +18,9 @@ NAUTILUS_EXTENSION="$DATA_HOME/nautilus-python/extensions/omarchy_quickshare.py"
 # nautilus-python embeds the system interpreter; a mise/pyenv/asdf python earlier in PATH may lack its GObject bindings.
 SYSTEM_PYTHON=/usr/bin/python
 NAUTILUS_PYTHON_LIBRARY=/usr/lib/nautilus/extensions-4/libnautilus-python.so
+NAUTILUS_REGISTERED=false
 LANGUAGE=${QUICKSHARE_LANGUAGE:-en}
-MINIMUM_BACKEND_VERSION=0.3.7
+MINIMUM_BACKEND_VERSION=0.3.9
 backend_version_supported() {
   local version=${1:-} index LC_ALL=C
   local -a actual minimum
@@ -148,10 +149,9 @@ preserve_language() {
   mv -f -- "$temporary" "$CONFIG_HOME/omarchy-quickshare/language"
 }
 check_nautilus() {
-  require_commands "$SYSTEM_PYTHON" nautilus
-  "$SYSTEM_PYTHON" -c 'import gi; gi.require_version("Nautilus", "4.1"); gi.require_version("Gtk", "4.0"); from gi.repository import Nautilus, Gtk' || fail \
-    'Install nautilus, nautilus-python, python-gobject and gtk4 first.' 'Instala primero nautilus, nautilus-python, python-gobject y gtk4.'
-  [[ -f $NAUTILUS_PYTHON_LIBRARY ]] || fail 'Install nautilus-python first.' 'Instala primero nautilus-python.'
+  [[ -x $SYSTEM_PYTHON && -f $NAUTILUS_PYTHON_LIBRARY ]] || return 1
+  command -v nautilus >/dev/null || return 1
+  "$SYSTEM_PYTHON" -c 'import gi; gi.require_version("Nautilus", "4.1"); gi.require_version("Gtk", "4.0"); from gi.repository import Nautilus, Gtk' >/dev/null 2>&1
 }
 pause_service() {
   check_idle
@@ -161,11 +161,22 @@ pause_service() {
     systemctl --user stop omarchy-quickshare.service
   fi
 }
+unregister_nautilus() {
+  if [[ -L $NAUTILUS_EXTENSION && $(readlink "$NAUTILUS_EXTENSION") == "$NAUTILUS_TARGET" ]]; then
+    rm -- "$NAUTILUS_EXTENSION"
+  fi
+}
 register_nautilus() {
+  NAUTILUS_REGISTERED=false
+  if ! check_nautilus; then
+    unregister_nautilus
+    return 0
+  fi
   mkdir -p "$(dirname "$NAUTILUS_EXTENSION")"
   if [[ ! -e $NAUTILUS_EXTENSION && ! -L $NAUTILUS_EXTENSION ]]; then
     ln -s -- "$NAUTILUS_TARGET" "$NAUTILUS_EXTENSION"
   fi
+  NAUTILUS_REGISTERED=true
 }
 install_unit() {
   local mode=$1 binary snapshot

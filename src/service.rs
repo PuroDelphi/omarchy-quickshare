@@ -6,11 +6,12 @@ use directories::{ProjectDirs, UserDirs};
 use base64::Engine as _;
 use rqs_lib::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use rqs_lib::{
-    EndpointInfo, EngineOptions, OutboundFile, OutboundPayload, QrInvitation, QrPeer, QrSendContext, SendInfo,
+    EndpointInfo, EngineOptions, EngineShutdown, OutboundFile, OutboundPayload, QrInvitation, QrPeer, QrSendContext, SendInfo,
     Visibility, DISCOVERY_PEER_LIMIT, LAN_PEER_TTL, MAX_TOTAL_BYTES, RQS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -840,7 +841,49 @@ async fn notify(connection: &zbus::Connection, transfer: &Transfer, config: &Pat
         .await?)
 }
 
+fn shutdown_signals(shutdown: EngineShutdown) -> Result<tokio_util::task::AbortOnDropHandle<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    // Install both handlers before any constructor/await can touch BlueZ.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        shutdown.cancel();
+    })))
+}
+// Only for work that has not acquired engine/radio ownership. Mutating engine
+// construction is awaited through its own shared shutdown budget instead.
+async fn read_until_shutdown<T>(
+    shutdown: &EngineShutdown,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(rqs_lib::StartupCancelled.into()),
+        result = future => result,
+    }
+}
+
+
 pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions) -> Result<()> {
+    let shutdown = EngineShutdown::default();
+    let _signals = shutdown_signals(shutdown.clone())?;
+    match serve_until_shutdown(port, download, options, shutdown).await {
+        Err(error) if error.is::<rqs_lib::StartupCancelled>() => Ok(()),
+        result => result,
+    }
+}
+
+async fn serve_until_shutdown(
+    port: u16,
+    download: Option<PathBuf>,
+    options: EngineOptions,
+    shutdown: EngineShutdown,
+) -> Result<()> {
+    let (shell_config, directory) = read_until_shutdown(&shutdown, async {
     let preferences = Preferences::load()?;
     let shell_config = UserDirs::new()
         .context("Cannot find the user's home directory")?
@@ -849,17 +892,24 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
     let directory = download.unwrap_or(preferences.download_directory);
     tokio::fs::create_dir_all(&directory).await?;
     let directory = validate_directory(&directory).await?;
+        Ok((shell_config, directory))
+    }).await?;
     let mut engine = RQS::with_options(
         Visibility::Invisible,
         Some(port as u32),
         Some(directory.clone()),
         options.clone(),
     );
+    // Every exit after engine ownership is established drains the same shutdown
+    // budget, including startup errors and cancellation during a D-Bus reply.
+    let outcome: Result<()> = async {
     let mut events = engine.message_sender.subscribe();
     let (devices_tx, mut devices_rx) = broadcast::channel(64);
     let (commands_tx, mut commands_rx) = mpsc::channel(32);
     let (revisions, mut revision_rx) = watch::channel(0_u64);
-    let capabilities = local_capabilities(&options).await;
+    let capabilities = read_until_shutdown(&shutdown, async {
+        Ok(local_capabilities(&options).await)
+    }).await?;
     let shared = Arc::new(Shared {
         state: RwLock::new(Snapshot {
             version: 1,
@@ -882,11 +932,13 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
         commands: commands_tx,
     });
     // Acquire the session name before starting radio tasks, so a second instance cannot advertise.
-    let connection = zbus::connection::Builder::session()?
-        .name(BUS)?
-        .serve_at(PATH, Interface(shared.clone()))?
-        .build()
-        .await?;
+    let connection = read_until_shutdown(&shutdown, async {
+        Ok(zbus::connection::Builder::session()?
+            .name(BUS)?
+            .serve_at(PATH, Interface(shared.clone()))?
+            .build()
+            .await?)
+    }).await?;
     let integration = match NautilusIntegration::new() {
         Ok(integration) => integration,
         Err(error) => {
@@ -905,12 +957,12 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
     };
     tokio::pin!(integration_monitor);
     let mut integration_monitor_active = true;
-    let outgoing = engine.run().await?;
+    let outgoing = engine.run(shutdown.clone()).await?;
     engine.discovery(devices_tx)?;
     let mut qr_matches = engine.take_qr_matches()?;
     let signal_connection = connection.clone();
     let signal_shared = shared.clone();
-    let publisher = tokio::spawn(async move {
+    let _publisher = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         while revision_rx.changed().await.is_ok() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             revision_rx.borrow_and_update();
@@ -926,9 +978,15 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
                 Err(error) => tracing::error!(%error, "No se pudo serializar estado"),
             }
         }
-    });
+    }));
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     let mut notifications = BTreeMap::<u32, (String, u64, bool)>::new();
+    // Interrupt an await inside an event arm too (notifications, operations,
+    // CloseNotification), rather than waiting for the next select iteration.
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(()),
+        result = async {
     let notification_proxy = zbus::Proxy::new(
         &connection,
         "org.freedesktop.Notifications",
@@ -937,8 +995,6 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
     )
     .await?;
     let mut actions = notification_proxy.receive_signal("ActionInvoked").await?;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
     loop {
         tokio::select! {
             result = &mut integration_monitor, if integration_monitor_active => {
@@ -950,7 +1006,6 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
                     shared.changed();
                 }
             }
-            _ = &mut interrupt => break,
             Some(operation) = commands_rx.recv() => {
                 let result = apply_operation(&shared, &mut engine, &outgoing, operation.command).await;
                 let _ = operation.reply.send(result);
@@ -1027,15 +1082,19 @@ pub async fn serve(port: u16, download: Option<PathBuf>, options: EngineOptions)
             }
         }
     }
-    engine.stop().await;
-    publisher.abort();
     Ok(())
+        } => result,
+    }
+    }.await;
+    engine.stop().await?;
+    outcome
 }
 
 async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;

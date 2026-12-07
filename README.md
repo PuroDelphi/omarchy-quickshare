@@ -7,7 +7,7 @@ Send photos, videos and files between your Android phone and Omarchy using the p
 ![Omarchy Quick Share — Android file sharing for your desktop](preview.png)
 
 - **Native desktop experience:** a theme-integrated bar widget, transfer panel and incoming notifications.
-- **One file or a whole selection:** send from the panel or Nautilus's **Send via Quick Share** menu.
+- **One file or a whole selection:** send from the panel, with an optional Nautilus **Send via Quick Share** menu.
 - **Stay in control:** compare the code, approve incoming files, follow progress and cancel explicitly.
 - **English or Español:** choose your language in the panel.
 - **Optional transfer effects:** in **Settings → Transfer effects**, enable **Animated transfer companion** (off by default). Try an eight-second visual preview without sending files. See the [user guide](docs/USER_GUIDE.md#transfer-effects).
@@ -22,11 +22,11 @@ On an Omarchy desktop:
 omarchy plugin add https://github.com/PuroDelphi/omarchy-quickshare.git --enable
 ```
 
-Open **Quick Share** from the bar and select **Install service**. A terminal opens to set up the Rust service and file-manager integration. Read its messages and authorize dependency installation if requested. Wait for **Ready** before sharing files.
+Open **Quick Share** from the bar and select **Install service**. A terminal opens to set up the Rust service and, when its dependencies are available, the optional Nautilus integration. Read its messages and authorize dependency installation if requested. Wait for **Ready** before sharing files.
 
-Requirements: Omarchy/Quickshell, BlueZ for Bluetooth, a working desktop file chooser and Nautilus for the context-menu action. Source setup also needs Rust/Cargo and build dependencies. See the [installation guide](docs/INSTALLATION.md) for the complete dependency list and package-mode details.
+Requirements: Omarchy/Quickshell, BlueZ for Bluetooth and a working desktop portal file chooser. Nautilus, Python/GObject and Gtk are not required by the Quick Share backend; only the optional Nautilus menu needs them. Use the panel with Flea or another file manager. Source setup also needs Rust/Cargo and build dependencies. See the [installation guide](docs/INSTALLATION.md) for the complete dependency list and package-mode details.
 
-After first setup, save work and restart Nautilus to load its extension.
+If you use Nautilus, install its optional dependencies, run **Install service** or **Update service**, then save work and restart Nautilus to load the extension.
 
 ## Receive on Omarchy
 
@@ -66,9 +66,9 @@ Finish or cancel active transfers first.
 omarchy plugin update macondo.quickshare
 ```
 
-Open **Settings** in the panel to reveal the **Service** controls, then select **Update service**. This updates the Rust backend from the current plugin checkout; system-package changes require terminal authorization. Backend/client **0.3.7 or newer** is required: installation/repair and the panel verify the installed executable and the running daemon's implementation version, not only the snapshot API number. Install service also offers an authorized upgrade of an older system package. This includes the earlier mDNS reception/resource-limit and outgoing-file fixes; updating the panel or reloading the shell alone does not update an older daemon.
+Open **Settings** in the panel to reveal the **Service** controls, then select **Update service**. This updates the Rust backend from the current plugin checkout; system-package changes require terminal authorization. Backend/client **0.3.9 or newer** is required: installation/repair and the panel verify the installed executable and the running daemon's implementation version, not only the snapshot API number. Install service also offers an authorized upgrade of an older system package. Updating the panel or reloading the shell alone does not update an older daemon.
 
-Stable **0.3.8** fixes service setup when mise/pyenv/asdf selects another Python and restores Bluetooth automatically after an adapter power cycle or an initially unavailable adapter. Update the plugin and then **Update service** to obtain both fixes; if the original installation failed, choose **Install service** instead. The security minimum remains 0.3.7.
+Stable **0.3.9** fixes cancellation and shutdown during Bluetooth recovery, and makes the Nautilus integration optional. Update the plugin and then **Update service** for the fixes; if the original installation failed, choose **Install service** instead. Preferences and received files are preserved.
 
 To uninstall, open **Settings**, select **Remove service** first, then run:
 

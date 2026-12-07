@@ -1,13 +1,18 @@
 # Build with scripts/build-package.sh from a source checkout.
 pkgname=omarchy-quickshare
-pkgver=0.3.8
+pkgver=0.3.9
 pkgrel=1
 pkgdesc='Quick Share Rust backend for the native Omarchy plugin'
 url='https://github.com/PuroDelphi/omarchy-quickshare'
 arch=('x86_64' 'aarch64')
 license=('MIT' 'GPL-3.0-only')
 # NetworkManager's shared IPv4 method starts its own dnsmasq; do not enable dnsmasq.service.
-depends=('bluez' 'dbus' 'networkmanager' 'dnsmasq' 'xdg-desktop-portal' 'quickshell' 'omarchy' 'jq' 'nautilus' 'nautilus-python' 'python' 'python-gobject' 'gtk4')
+depends=('bluez' 'dbus' 'networkmanager' 'dnsmasq' 'xdg-desktop-portal' 'quickshell' 'omarchy' 'jq')
+optdepends=('nautilus: optional Send via Quick Share file-manager menu'
+            'nautilus-python: Python extension loader for the optional Nautilus menu'
+            'python: system interpreter for the optional Nautilus menu'
+            'python-gobject: GObject bindings for the optional Nautilus menu'
+            'gtk4: GTK bindings for the optional Nautilus menu')
 makedepends=('rust' 'cargo' 'protobuf' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz")
 # The builder materializes the actual archive digest in the distributable PKGBUILD.

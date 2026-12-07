@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
+use crate::Shutdown;
 
 /// The currently published backend, or `None` while it is down.
 pub(crate) type Slot<T> = Arc<watch::Sender<Option<Arc<T>>>>;
@@ -110,7 +111,8 @@ async fn wait_released<T>(released: &Weak<T>, ctk: &CancellationToken, pace: Pac
 /// `make` builds an instance, `run` drives it until it ends, and `report` receives
 /// user-visible errors with the same prefixes the engine used before supervision
 /// ("Bluetooth initialization: ..." and "Bluetooth transport: ...").
-/// `Bluetooth::new` is never aborted mid-call. Cancellation is honoured between steps.
+/// `make` receives the engine's shared cancellation/deadline owner and must
+/// finish or retain durable recovery intent before returning on cancellation.
 pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
     slot: Slot<T>,
     start: Start<T>,
@@ -118,14 +120,15 @@ pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
     mut run: Run,
     report: Report,
     pace: Pace,
-    ctk: CancellationToken,
+    shutdown: Arc<Shutdown>,
 ) where
-    Make: FnMut() -> MakeFut,
+    Make: FnMut(Arc<Shutdown>) -> MakeFut,
     MakeFut: Future<Output = Result<T>>,
     Run: FnMut(Arc<T>) -> RunFut,
     RunFut: Future<Output = Result<()>>,
     Report: Fn(String),
 {
+    let ctk = shutdown.token.clone();
     let mut reported = None;
     let mut next = None;
     // Whether the next published instance is a recovery, for the log line.
@@ -147,9 +150,15 @@ pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
         while !ctk.is_cancelled() {
             let instance = match next.take() {
                 Some(instance) => instance,
-                None => match make().await {
+                None => match make(shutdown.clone()).await {
                     Ok(instance) => instance,
                     Err(error) => {
+                        if ctk.is_cancelled() {
+                            if !error.is::<crate::StartupCancelled>() {
+                                shutdown.unconfirmed(&error);
+                            }
+                            return;
+                        }
                         note(&report, &mut reported, format!("Bluetooth initialization: {error:#}"));
                         if !backoff.wait(&ctk).await {
                             return;
@@ -158,6 +167,11 @@ pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
                     }
                 },
             };
+            // A constructor can finish concurrently with cancellation. Never
+            // publish or run its result after the stop request.
+            if ctk.is_cancelled() {
+                return;
+            }
             let instance = Arc::new(instance);
             let released = Arc::downgrade(&instance);
             if rebuilt {
@@ -168,6 +182,11 @@ pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
             let result = run(instance).await;
             slot.send_replace(None);
             if ctk.is_cancelled() {
+                if let Err(error) = &result {
+                    if !error.is::<crate::StartupCancelled>() {
+                        shutdown.unconfirmed(error);
+                    }
+                }
                 return;
             }
             rebuilt = true;
@@ -195,7 +214,7 @@ pub(crate) async fn supervise<T, Make, MakeFut, Run, RunFut, Report>(
         }
     };
     supervision.await;
-    slot.send_replace(None);
+    slot.send_if_modified(|current| current.take().is_some());
 }
 
 /// Runs `discover` against each published instance in turn.
@@ -216,6 +235,9 @@ pub(crate) async fn follow<T, Discover, DiscoverFut, Report>(
 {
     loop {
         let instance = loop {
+            if ctk.is_cancelled() {
+                return;
+            }
             if let Some(instance) = slot.borrow_and_update().clone() {
                 break instance;
             }
@@ -224,6 +246,9 @@ pub(crate) async fn follow<T, Discover, DiscoverFut, Report>(
                 changed = slot.changed() => if changed.is_err() { return },
             }
         };
+        if ctk.is_cancelled() {
+            return;
+        }
         let current = ctk.child_token();
         let mut discovery = std::pin::pin!(discover(instance, current.clone()));
         let mut ended = false;
@@ -313,7 +338,7 @@ mod tests {
             {
                 let receiver = receiver.clone();
                 let empty_when_built = empty_when_built.clone();
-                move || {
+                move |_| {
                     empty_when_built.lock().unwrap().push(receiver.borrow().is_none());
                     async { Ok(Probe(2)) }
                 }
@@ -335,7 +360,7 @@ mod tests {
             },
             report,
             FAST,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         eventually("the rebuilt instance", || published(&receiver, 2)).await;
         assert_eq!(*empty_when_built.lock().unwrap(), vec![true]);
@@ -363,7 +388,7 @@ mod tests {
                 Start::Failed(seed.into()),
                 {
                     let attempts = attempts.clone();
-                    move || {
+                    move |_| {
                         let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                         async move {
                             if attempt < 3 {
@@ -386,7 +411,7 @@ mod tests {
                 },
                 report,
                 FAST,
-                ctk.clone(),
+                Arc::new(Shutdown::new(ctk.clone())),
             ));
             eventually("recovery after three failed attempts", || published(&receiver, 9)).await;
             assert_eq!(reports.lock().unwrap().len(), expected, "seed: {seed}");
@@ -412,7 +437,7 @@ mod tests {
             Start::Running(Probe(1)),
             {
                 let makes = makes.clone();
-                move || {
+                move |_| {
                     makes.fetch_add(1, Ordering::SeqCst);
                     async { Ok(Probe(2)) }
                 }
@@ -435,7 +460,7 @@ mod tests {
             },
             |_| {},
             FAST,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         eventually("the first instance", || published(&receiver, 1)).await;
         // A straggler, such as an in-flight connect, still holds the old instance.
@@ -459,7 +484,7 @@ mod tests {
         let task = tokio::spawn(supervise(
             sender,
             Start::Running(Probe(1)),
-            || async { Ok(Probe(2)) },
+            |_| async { Ok(Probe(2)) },
             {
                 let ctk = ctk.clone();
                 move |_: Arc<Probe>| {
@@ -472,7 +497,7 @@ mod tests {
             },
             |_| {},
             FAST,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         eventually("the instance", || published(&receiver, 1)).await;
         ctk.cancel();
@@ -485,11 +510,11 @@ mod tests {
         let task = tokio::spawn(supervise(
             sender,
             Start::Failed("Bluetooth initialization: adapter powered off".into()),
-            || async { Err::<Probe, _>(anyhow!("adapter powered off")) },
+            |_| async { Err::<Probe, _>(anyhow!("adapter powered off")) },
             |_: Arc<Probe>| async { Ok(()) },
             |_| {},
             slow,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         ctk.cancel();
         timeout(prompt, task).await.expect("stopped promptly during backoff").unwrap();
@@ -506,7 +531,7 @@ mod tests {
             Start::Running(Probe(1)),
             {
                 let built = built.clone();
-                move || {
+                move |_| {
                     let id = built.fetch_add(1, Ordering::SeqCst) as u32 + 1;
                     async move { Ok(Probe(id)) }
                 }
@@ -534,7 +559,7 @@ mod tests {
             },
             report,
             FAST,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         eventually("the fourth instance", || published(&receiver, 4)).await;
         assert_eq!(
@@ -557,7 +582,7 @@ mod tests {
             Start::Running(Probe(1)),
             {
                 let makes = makes.clone();
-                move || {
+                move |_| {
                     let id = makes.fetch_add(1, Ordering::SeqCst) as u32 + 2;
                     async move { Ok(Probe(id)) }
                 }
@@ -571,7 +596,7 @@ mod tests {
             },
             report,
             FAST,
-            ctk.clone(),
+            Arc::new(Shutdown::new(ctk.clone())),
         ));
         timeout(Duration::from_secs(5), task)
             .await
@@ -633,5 +658,53 @@ mod tests {
         assert_eq!(*reports.lock().unwrap(), vec!["Bluetooth discovery: scanner refused"]);
         ctk.cancel();
         timeout(Duration::from_secs(1), task).await.expect("follower stopped").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn shutdown_never_publishes_or_runs_a_late_constructor_result() {
+        struct Backend(Arc<AtomicUsize>);
+        impl Drop for Backend {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
+        let shutdown = Arc::new(Shutdown::new(CancellationToken::new()));
+        let (sender, receiver) = watch::channel(None);
+        let sender = Arc::new(sender);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        supervise(
+            sender.clone(),
+            Start::Failed("initial adapter unavailable".into()),
+            {
+                let dropped = dropped.clone();
+                move |shutdown| {
+                    let dropped = dropped.clone();
+                    async move {
+                        // The last constructor reply races the stop request.
+                        shutdown.cancel();
+                        Ok(Backend(dropped))
+                    }
+                }
+            },
+            {
+                let runs = runs.clone();
+                move |_| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                }
+            },
+            |_| {},
+            Pace { min: Duration::from_millis(1), ..Pace::DEFAULT },
+            shutdown,
+        ).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(receiver.borrow().is_none());
+        assert!(!receiver.has_changed().unwrap(), "a canceled backend was transiently published");
     }
 }

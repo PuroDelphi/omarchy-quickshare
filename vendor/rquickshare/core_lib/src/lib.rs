@@ -1,6 +1,6 @@
 #[macro_use]
 extern crate log;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use base64::Engine;
 use channel::{ChannelDirection, ChannelMessage};
 use hdl::{MDnsDiscovery, MDnsServer};
@@ -13,9 +13,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::future::Future;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio::task::JoinSet;
+use tokio::time::{timeout_at, Instant};
+use tokio_util::sync::CancellationToken;
 #[cfg(target_os = "linux")]
 mod bluetooth;
 #[cfg(target_os = "linux")]
@@ -53,6 +58,129 @@ pub mod location_nearby_connections {
     include!(concat!(env!("OUT_DIR"), "/location.nearby.connections.rs"));
 }
 
+// systemd grants 20s. All engine tasks share this one 15s deadline, leaving
+// 5s for process/runtime teardown. Work gets at most 5s after cancellation;
+// cleanup ends at 13s, task drain at 14s, and abort/join at the same 15s deadline.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+const RESTORE_RESERVE: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub(crate) struct Shutdown {
+    token: CancellationToken,
+    deadline: OnceLock<Instant>,
+    total: Duration,
+    restore: Duration,
+    failures: Mutex<Vec<String>>,
+}
+
+#[derive(Debug)]
+struct ShutdownExpired;
+
+impl std::fmt::Display for ShutdownExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("engine shutdown phase deadline expired; completion was not confirmed")
+    }
+}
+
+impl std::error::Error for ShutdownExpired {}
+
+#[derive(Debug)]
+pub struct StartupCancelled;
+
+impl std::fmt::Display for StartupCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("engine startup canceled")
+    }
+}
+
+impl std::error::Error for StartupCancelled {}
+/// Shared service/engine shutdown owner. Cancel before dropping constructors or
+/// tasks: the absolute deadline is recorded before any waiter is woken.
+#[derive(Clone, Debug)]
+pub struct EngineShutdown(Arc<Shutdown>);
+
+impl Default for EngineShutdown {
+    fn default() -> Self {
+        Self(Arc::new(Shutdown::new(CancellationToken::new())))
+    }
+}
+
+impl EngineShutdown {
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    pub async fn cancelled(&self) {
+        self.0.token.cancelled().await;
+    }
+}
+
+
+impl Shutdown {
+    fn new(token: CancellationToken) -> Self {
+        Self {
+            token, deadline: OnceLock::new(), total: SHUTDOWN_TIMEOUT,
+            restore: RESTORE_RESERVE, failures: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.deadline.get_or_init(|| Instant::now() + self.total)
+    }
+
+    fn cancel(&self) {
+        // Record before waking tasks, so no task can start a fresh grace period.
+        self.deadline();
+        self.token.cancel();
+    }
+    fn check_active(&self) -> Result<()> {
+        if self.token.is_cancelled() {
+            return Err(StartupCancelled.into());
+        }
+        Ok(())
+    }
+
+    fn unconfirmed(&self, error: &anyhow::Error) {
+        self.failures.lock().unwrap().push(format!("{error:#}"));
+    }
+    fn abort_reserve(&self) -> Duration {
+        self.total / 15
+    }
+
+    fn settings_reserve(&self) -> Duration {
+        self.abort_reserve() * 2
+    }
+
+    fn radio_reserve(&self) -> Duration {
+        self.total * 2 / 5
+    }
+
+
+
+    async fn finish<T>(
+        &self,
+        reserve: Duration,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            _ = self.token.cancelled() => {
+                let deadline = self.deadline() - reserve;
+                if Instant::now() >= deadline {
+                    return Err(ShutdownExpired.into());
+                }
+                timeout_at(deadline, future).await.map_err(|_| ShutdownExpired)?
+            }
+            result = &mut future => result,
+        }
+    }
+
+    async fn work<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+        self.finish(self.restore, future).await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub bluetooth: bool,
@@ -70,8 +198,8 @@ impl Default for EngineOptions {
 }
 #[derive(Debug)]
 pub struct RQS {
-    tracker: Option<TaskTracker>,
-    ctoken: Option<CancellationToken>,
+    tracker: Option<JoinSet<()>>,
+    shutdown: Option<Arc<Shutdown>>,
     discovery_ctk: Option<CancellationToken>,
     visibility_sender: watch::Sender<Visibility>,
     visibility_receiver: watch::Receiver<Visibility>,
@@ -121,7 +249,7 @@ impl RQS {
         let (qr_matches, qr_receiver) = mpsc::channel(16);
         Self {
             tracker: None,
-            ctoken: None,
+            shutdown: None,
             discovery_ctk: None,
             visibility_sender,
             visibility_receiver,
@@ -147,7 +275,7 @@ impl RQS {
         if let Some(invitation) = &invitation {
             ensure!(
                 self.options.lan
-                    && self.ctoken.as_ref().is_some_and(|token| !token.is_cancelled()),
+                    && self.shutdown.as_ref().is_some_and(|shutdown| !shutdown.token.is_cancelled()),
                 "QR sending requires a running LAN engine"
             );
             ensure!(
@@ -168,18 +296,26 @@ impl RQS {
             ..Default::default()
         });
     }
-    pub async fn run(&mut self) -> Result<mpsc::Sender<SendInfo>> {
+    pub async fn run(&mut self, shutdown: EngineShutdown) -> Result<mpsc::Sender<SendInfo>> {
         ensure!(self.tracker.is_none(), "engine is already running");
         ensure!(
             self.options.lan || self.options.bluetooth,
             "no session transport is enabled"
         );
-        if let Err(error) = network::NetworkManager::recover().await {
+        let shutdown = shutdown.0;
+        let token = shutdown.token.clone();
+        self.shutdown = Some(shutdown.clone());
+        shutdown.check_active()?;
+        if let Err(error) = shutdown.work(network::NetworkManager::recover()).await {
+            if token.is_cancelled() {
+                return Err(error);
+            }
             Self::background_error(
                 &self.message_sender,
                 format!("temporary network recovery: {error:#}"),
             );
         }
+        shutdown.check_active()?;
         let endpoint: [u8; 4] = {
             let mut rng = rand::rng();
             std::array::from_fn(|_| rng.sample(Alphanumeric))
@@ -202,8 +338,7 @@ impl RQS {
             )?),
             None => None,
         };
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
+        let mut tracker = JoinSet::new();
         let (incoming_sender, incoming_receiver) = mpsc::channel(16);
         #[cfg(target_os = "linux")]
         if self.options.bluetooth {
@@ -212,8 +347,15 @@ impl RQS {
                 name.clone(),
                 self.visibility_receiver.clone(),
                 self.message_sender.clone(),
+                shutdown.clone(),
             )
             .await;
+            if token.is_cancelled() {
+                match first {
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(StartupCancelled.into()),
+                }
+            }
             let start = match first {
                 Ok(bluetooth) => bluetooth_supervisor::Start::Running(bluetooth),
                 Err(error) => {
@@ -237,18 +379,19 @@ impl RQS {
             tracker.spawn(bluetooth_supervisor::supervise(
                 self.bluetooth.clone(),
                 start,
-                move || {
+                move |shutdown| {
                     bluetooth::Bluetooth::new(
                         endpoint,
                         make_name.clone(),
                         make_visibility.clone(),
                         make_events.clone(),
+                        shutdown,
                     )
                 },
                 move |bluetooth| bluetooth.run(incoming_sender.clone(), run_token.clone()),
                 move |message| Self::background_error(&events, message),
                 bluetooth_supervisor::Pace::DEFAULT,
-                token.clone(),
+                shutdown.clone(),
             ));
         }
         #[cfg(not(target_os = "linux"))]
@@ -302,16 +445,16 @@ impl RQS {
             }
         });
         self.tracker = Some(tracker);
-        self.ctoken = Some(token);
+        self.shutdown = Some(shutdown);
         Ok(send_sender)
     }
     pub fn discovery(&mut self, sender: broadcast::Sender<EndpointInfo>) -> Result<()> {
         self.stop_discovery();
         let tracker = self
             .tracker
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow!("engine must start before discovery"))?;
-        let token = CancellationToken::new();
+        let token = self.shutdown.as_ref().context("engine shutdown owner missing")?.token.child_token();
         let (proxy, _) = broadcast::channel(256);
         let mut receive = proxy.subscribe();
         let mdns = if self.options.lan {
@@ -335,9 +478,10 @@ impl RQS {
         if self.options.bluetooth {
             // Follows the published backend, so discovery restarts on a rebuilt instance.
             let events = self.message_sender.clone();
+            let shutdown = self.shutdown.as_ref().context("engine shutdown owner missing")?.clone();
             tracker.spawn(bluetooth_supervisor::follow(
                 self.bluetooth.subscribe(),
-                move |bluetooth, ctk| bluetooth.discover(proxy.clone(), ctk),
+                move |bluetooth, ctk| bluetooth.discover(proxy.clone(), ctk, shutdown.clone()),
                 move |message| Self::background_error(&events, message),
                 token.clone(),
             ));
@@ -407,20 +551,47 @@ impl RQS {
     pub fn change_visibility(&mut self, visibility: Visibility) {
         self.visibility_sender.send_replace(visibility);
     }
-    pub async fn stop(&mut self) {
+    pub async fn stop(&mut self) -> Result<()> {
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.cancel();
+        }
         self.stop_discovery();
         self.qr_invitation.send_replace(None);
-        if let Some(token) = self.ctoken.take() {
-            token.cancel();
-        }
-        if let Some(tracker) = self.tracker.take() {
-            tracker.close();
-            tracker.wait().await;
-        }
         #[cfg(target_os = "linux")]
-        {
-            self.bluetooth.send_replace(None);
+        self.bluetooth.send_replace(None);
+        if let Some(mut tracker) = self.tracker.take() {
+            let shutdown = self.shutdown.as_ref().context("engine shutdown owner missing")?;
+            let drain = async {
+                let mut errors = Vec::new();
+                while let Some(result) = tracker.join_next().await {
+                    if let Err(error) = result {
+                        errors.push(error.to_string());
+                    }
+                }
+                ensure!(errors.is_empty(), "engine tasks failed: {}", errors.join("; "));
+                Ok(())
+            };
+            if let Err(error) = shutdown.finish(shutdown.abort_reserve(), drain).await {
+                tracker.abort_all();
+                let abort = async {
+                    while tracker.join_next().await.is_some() {}
+                    Ok(())
+                };
+                let aborted = shutdown.finish(Duration::ZERO, abort).await;
+                // Never claim success for an unconfirmed restore or detached
+                // task; durable recovery intent survives bounded abort/join.
+                return Err(error.context(format!(
+                    "engine task drain failed; abort result: {aborted:?}; pending recovery journals retained"
+                )));
+            }
         }
+        if let Some(shutdown) = &self.shutdown {
+            let failures = shutdown.failures.lock().unwrap();
+            ensure!(failures.is_empty(),
+                "engine shutdown restoration was not confirmed: {}", failures.join("; "));
+        }
+        self.shutdown = None;
+        Ok(())
     }
     pub fn set_download_path(&self, path: Option<PathBuf>) {
         *self.download.write() = path.unwrap_or_else(utils::get_download_dir);
@@ -508,7 +679,8 @@ mod discovery_route_tests {
         assert!(engine.set_qr_invitation(Some(invitation.clone())).is_err());
         let _receive = engine.take_qr_matches().unwrap();
         assert!(engine.take_qr_matches().is_err());
-        engine.ctoken = Some(CancellationToken::new());
+        let shutdown = EngineShutdown::default();
+        engine.shutdown = Some(shutdown.0.clone());
         engine.set_qr_invitation(Some(invitation.clone())).unwrap();
         assert_eq!(engine.qr_invitation.borrow().as_ref().unwrap().id(), invitation.id());
         engine.set_qr_invitation(None).unwrap();
@@ -516,7 +688,7 @@ mod discovery_route_tests {
         engine.options.lan = false;
         assert!(engine.set_qr_invitation(Some(invitation.clone())).is_err());
         engine.options.lan = true;
-        engine.ctoken.as_ref().unwrap().cancel();
+        shutdown.cancel();
         assert!(engine.set_qr_invitation(Some(invitation)).is_err());
         engine.set_qr_invitation(None).unwrap();
     }

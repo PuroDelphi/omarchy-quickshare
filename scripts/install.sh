@@ -6,7 +6,6 @@ ACTION=${1:-install}
 initialize
 check_checkout
 check_resources
-check_nautilus
 check_idle
 MODE=source
 STAGE=$(mktemp -d "$STATE_DIR/.build.XXXXXXXX")
@@ -85,5 +84,12 @@ fi
 install_unit "$MODE"
 say 'Service installed and running. The native Git plugin, preferences and received files were left intact. Visibility starts off.' \
   'Servicio instalado y activo. El plugin Git nativo, las preferencias y los archivos recibidos permanecen intactos. La visibilidad empieza desactivada.'
-say 'Nautilus: select one or several local files → Send via Quick Share. Reopen Nautilus if the menu has not loaded yet.' \
-  'Nautilus: selecciona uno o varios archivos locales → Enviar por Quick Share. Reabre Nautilus si el menú aún no aparece.'
+if $NAUTILUS_REGISTERED; then
+  say 'Nautilus: select one or several local files → Send via Quick Share. Reopen Nautilus if the menu has not loaded yet.' \
+    'Nautilus: selecciona uno o varios archivos locales → Enviar por Quick Share. Reabre Nautilus si el menú aún no aparece.'
+else
+  say 'Nautilus integration is unavailable; no file-manager menu was installed. Use Choose files… in the Quick Share panel (desktop portal) to send files.' \
+    'La integración Nautilus no está disponible; no se instaló ningún menú de archivos. Usa Elegir archivos… en el panel Quick Share (portal del escritorio) para enviar archivos.'
+  say 'To enable the Nautilus menu, install nautilus nautilus-python python python-gobject gtk4, then run Install service or Update service again.' \
+    'Para activar el menú Nautilus, instala nautilus nautilus-python python python-gobject gtk4 y repite Instalar servicio o Actualizar servicio.'
+fi

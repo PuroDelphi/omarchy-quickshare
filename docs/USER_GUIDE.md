@@ -74,6 +74,8 @@ This QR flow discovers receivers over **LAN**; it does not implement Bluetooth-o
 
 ### From Nautilus
 
+This integration is optional. Quick Share also works without Nautilus: use the panel's file chooser with Flea or another file manager. To add the menu later, install the [optional Nautilus dependencies](INSTALLATION.md#dependencies), run **Install service** or **Update service**, then restart Nautilus after saving work.
+
 Select one or multiple local files, right-click and choose **Send via Quick Share**. This opens the panel with the exact selection; you still control the destination, Send and consent.
 
 ![Two local files selected in Nautilus with Send via Quick Share in the context menu](assets/screenshots/06-nautilus-menu.png)
@@ -156,7 +158,7 @@ Open Quick Share **Receive** mode on the phone. Refresh the PC's nearby-device l
 
 ### The Nautilus menu is absent
 
-Ensure service setup installed the extension and `nautilus-python`. Restart Nautilus after saving work. The action is offered for local regular files, not folders or remote/mixed selections.
+The Nautilus menu is optional and is skipped if its dependency stack is unavailable. Install `nautilus`, `nautilus-python`, system `python`, `python-gobject` and `gtk4`, then run **Install service** or **Update service** again and restart Nautilus after saving work. The action is offered for local regular files, not folders or remote/mixed selections. Other file managers can use Quick Share through the panel; no Nautilus packages are needed for that workflow.
 
 ### A zero-byte file is rejected
 
