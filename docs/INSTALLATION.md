@@ -62,6 +62,8 @@ An existing `/usr/bin/omarchy-quickshare` package is used rather than silently s
 
 Package changes use the real package manager and require local authorization. Package generation uses source from the current plugin checkout, not an unrelated remote build script or a promised AUR package.
 
+Before installing a locally built update, the authorized installer copies the archive into a private, root-owned directory under `/var/cache`. The original is read with the desktop user's permissions. The installer verifies the SHA-256 digest and the package name and version (including the Arch package revision) of the protected copy. Pacman installs that same copy with its normal confirmation and policy. The digest checks that the copy matches the local build output; it is not a signature for the checkout or a substitute for trusting the build. No archive is installed if verification fails.
+
 ## Update
 
 Finish or explicitly cancel active transfers first.
