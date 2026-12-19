@@ -77,7 +77,7 @@ prepare_nautilus() {
   esac
 }
 
-# The installer and terminal receipt wrapper are unmodified copies. Only the
+# The installer copy redirects the sudo entry point to a fixture. Only the
 # host boundaries (systemd, package building/installing, and Nautilus dependency
 # probing) are fixtures. Everything, including ownership records and symlinks,
 # lives under a temporary HOME with spaces; no sudo or host service is touched.
@@ -92,7 +92,8 @@ installer_case() {
   checkout="$CASE_DIR/home with spaces/.config/omarchy/plugins/macondo.quickshare"
   mkdir -p "$checkout/scripts" "$checkout/packaging" "$checkout/.git"
   cp "$ROOT/scripts/"{install.sh,setup-service.sh,service-common.sh} "$checkout/scripts/"
-  cp "$ROOT/packaging/"{omarchy-quickshare.service,system-binary.conf,local-binary.conf} "$checkout/packaging/"
+  sed -i 's|/usr/bin/sudo -- /usr/bin/bash|sudo -- /usr/bin/bash|' "$checkout/scripts/install.sh"
+  cp "$ROOT/packaging/"{PKGBUILD,omarchy-quickshare.service,system-binary.conf,local-binary.conf} "$checkout/packaging/"
   printf '{"id":"macondo.quickshare","version":"0.3.9"}\n' > "$checkout/manifest.json"
   cat >> "$checkout/scripts/service-common.sh" <<'FIXTURE'
 # Test boundaries: isolated package path and optional desktop libraries.
@@ -153,7 +154,8 @@ FIXTURE
   cat > "$CASE_DIR/bin/sudo" <<'FIXTURE'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 4 && $1 == pacman && $2 == -U && $3 == -- && -f $4 ]] || exit 64
+[[ $# == 9 && $1 == -- && $2 == /usr/bin/bash && $3 == -p && $4 == -c && $6 == quickshare-package-install ]] || exit 64
+[[ -f $7 && $8 =~ ^[0-9a-f]{64}$ && $9 == 'omarchy-quickshare 0.3.9-1' ]] || exit 64
 printf 'package-install\n' >> "$CASE_DIR/events"
 (( PACKAGE_STATUS == 0 )) || exit "$PACKAGE_STATUS"
 printf '%s\n' "$INSTALLED_VERSION" > "$CASE_DIR/candidate"
@@ -167,7 +169,7 @@ printf 'build\n' >> "$CASE_DIR/events"
 mkdir -p "$QUICKSHARE_PACKAGE_OUTPUT"
 printf 'isolated package artifact\n' > "$QUICKSHARE_PACKAGE_OUTPUT/omarchy-quickshare-0.3.9-1-x86_64.pkg.tar.zst"
 FIXTURE
-  for command in makepkg cargo rustc protoc pkg-config; do
+  for command in makepkg cargo rustc protoc pkg-config setpriv; do
     printf '#!/usr/bin/env bash\nexit 64\n' > "$CASE_DIR/bin/$command"
   done
   chmod +x "$CASE_DIR/system-backend" "$CASE_DIR/bin/"*

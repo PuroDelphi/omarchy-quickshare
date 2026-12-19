@@ -3,6 +3,36 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/service-common.sh"
 ACTION=${1:-install}
 [[ $ACTION == install || $ACTION == update ]] || { printf 'Usage: %s [install|update]\n' "$0" >&2; exit 2; }
+install_verified_package() {
+  # Keep this fixed program in the sudo command; root must not run a helper
+  # loaded from a desktop-user-writable checkout or open the original path.
+  /usr/bin/sudo -- /usr/bin/bash -p -c '
+    set -euo pipefail
+    export LC_ALL=C
+    umask 077
+    cd /
+    [[ $EUID == 0 && ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || exit 1
+    source_path=$1 expected_digest=$2 expected_identity=$3
+    protected=$(/usr/bin/mktemp -d /var/cache/omarchy-quickshare.XXXXXXXX)
+    package=$protected/package.pkg.tar
+    cleanup() {
+      /usr/bin/rm -f -- "$package"
+      /usr/bin/rmdir -- "$protected"
+    }
+    trap cleanup EXIT
+    trap "exit 129" HUP
+    trap "exit 130" INT
+    trap "exit 143" TERM
+    # The input is opened as the invoking user. Only root writes the copy.
+    # Leave the terminal on stdin for the usual pacman confirmation prompt.
+    /usr/bin/setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --no-new-privs \
+      -- /usr/bin/dd "if=$source_path" iflag=nofollow,nonblock status=none > "$package"
+    actual_digest=$(/usr/bin/sha256sum < "$package")
+    [[ ${actual_digest%% *} == "$expected_digest" ]] || exit 1
+    [[ $(/usr/bin/pacman -Qp -- "$package") == "$expected_identity" ]] || exit 1
+    /usr/bin/pacman -U -- "$package"
+  ' quickshare-package-install "$1" "$2" "$3"
+}
 initialize
 check_checkout
 check_resources
@@ -14,18 +44,27 @@ if package_installed; then
   MODE=package
   require_commands pacman
   if [[ $ACTION == update ]] || ! backend_supported "$SYSTEM_BINARY"; then
-    require_commands makepkg cargo rustc protoc pkg-config sudo
+    require_commands makepkg cargo rustc protoc pkg-config sudo setpriv
     confirm \
       'Build the current checkout and authorize sudo pacman -U for the Quick Share package? Shared dependencies will not be removed. [y/N]' \
       '¿Compilar el checkout actual y autorizar sudo pacman -U para el paquete Quick Share? No se retirarán dependencias compartidas. [s/N]' || exit 2
     QUICKSHARE_PACKAGE_OUTPUT="$STAGE/packages" bash "$ROOT/scripts/build-package.sh" --noconfirm
-    PACKAGES=("$STAGE/packages/"omarchy-quickshare-[0-9]*.pkg.tar.*)
-    [[ ${#PACKAGES[@]} == 1 && -f ${PACKAGES[0]} ]] || fail 'Expected exactly one Quick Share package artifact.' 'Se esperaba exactamente un paquete Quick Share compilado.'
+    shopt -s nullglob
+    PACKAGES=("$STAGE/packages/"omarchy-quickshare-[0-9]*.pkg.tar{,.*})
+    shopt -u nullglob
+    [[ ${#PACKAGES[@]} == 1 && -f ${PACKAGES[0]} && ! -L ${PACKAGES[0]} ]] || fail \
+      'Expected exactly one regular Quick Share package artifact.' 'Se esperaba exactamente un archivo de paquete Quick Share normal.'
+    EXPECTED_VERSION=$(jq -er '.version | strings' "$ROOT/manifest.json")
+    PACKAGE_RELEASE=$(sed -n 's/^pkgrel=//p' "$ROOT/packaging/PKGBUILD")
+    [[ $EXPECTED_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $PACKAGE_RELEASE =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail \
+      'Cannot determine the expected package version.' 'No se puede determinar la versión esperada del paquete.'
+    PACKAGE_DIGEST=$(sha256sum < "${PACKAGES[0]}")
     check_resources
     pause_service
-    sudo pacman -U -- "${PACKAGES[0]}"
+    install_verified_package "${PACKAGES[0]}" "${PACKAGE_DIGEST%% *}" "omarchy-quickshare $EXPECTED_VERSION-$PACKAGE_RELEASE" || fail \
+      'Package verification or installation failed.' 'Falló la verificación o instalación del paquete.'
     backend_supported "$SYSTEM_BINARY" &&
-      [[ $("$SYSTEM_BINARY" --version) == "omarchy-quickshare $(jq -r .version "$ROOT/manifest.json")" ]] || fail \
+      [[ $("$SYSTEM_BINARY" --version) == "omarchy-quickshare $EXPECTED_VERSION" ]] || fail \
       'Installed backend is unsupported or does not match the checkout.' 'El servicio instalado no es compatible o no coincide con el checkout.'
   else
     pause_service
