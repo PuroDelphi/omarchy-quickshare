@@ -1,6 +1,6 @@
 import QtQuick
 import qs.Ui as Ui
-import qs.Commons
+import qs.Commons as Commons
 
 Ui.BarIconButton {
   id: root
@@ -40,10 +40,10 @@ Ui.BarIconButton {
     target: root.effectsRegisteredService
     function onPanelAnchorChanged() { root.registerEffectsAnchor() }
   }
-  readonly property bool incoming: service && service.transfers.some(function(t) {
+  readonly property bool incoming: !!service && service.transfers.some(function(t) {
     return t.direction === "inbound" && t.state === "waiting_acceptance"
   })
-  readonly property bool awaitingPin: service && service.transfers.some(function(t) {
+  readonly property bool awaitingPin: !!service && service.transfers.some(function(t) {
     return t.direction === "outbound" && t.state === "waiting_acceptance"
   })
   readonly property int activeTransfers: service ? service.transfers.filter(function(t) {
@@ -59,7 +59,9 @@ Ui.BarIconButton {
   Accessible.role: Accessible.Button
   Accessible.name: statusText
   text: "󰒗"
-  foreground: incoming || awaitingPin ? (bar ? bar.urgent : Color.urgent) : (bar ? bar.barForeground : Color.foreground)
+  // Fill the cross-axis on side bars; BarIconButton centers the glyph upright.
+  fixedWidth: root.vertical ? root.barSize : root.slotSize
+  foreground: incoming || awaitingPin ? (bar ? bar.urgent : Commons.Color.urgent) : (bar ? bar.barForeground : Commons.Color.foreground)
   opacity: service && service.online ? 1 : 0.5
   onPressed: function(buttonCode) {
     if (buttonCode === Qt.RightButton && service) service.refresh()

@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Ui as Ui
 import qs.Commons
+import qs.Commons as Commons
 
 Ui.Panel {
   id: root
@@ -30,7 +31,7 @@ Ui.Panel {
   onServiceChanged: registerEffectsAnchor()
   bar: service ? service.panelBar : null
   manageIpc: false
-  readonly property color foreground: Color.popups.text
+  readonly property color foreground: Commons.Color.popups.text
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: Style.font.family
   readonly property var devices: service ? service.devices : []
@@ -177,8 +178,8 @@ Ui.Panel {
     default property alias content: body.data
     Layout.fillWidth: true
     implicitHeight: body.implicitHeight + Style.space(28)
-    color: Color.popups.background
-    borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+    color: Commons.Color.popups.background
+    borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
     radius: Style.cornerRadius
     ColumnLayout {
       id: body
@@ -196,8 +197,8 @@ Ui.Panel {
     property bool muted: false
     implicitWidth: badgeText.implicitWidth + Style.space(14)
     implicitHeight: badgeText.implicitHeight + Style.space(8)
-    color: emphasized ? Style.selectedFillFor(root.foreground, Color.accent) : Style.normalFillFor(root.foreground, Color.accent)
-    borderSpec: Border.controlSpec(emphasized ? "selected" : "normal", root.foreground, Color.accent)
+    color: emphasized ? Style.selectedFillFor(root.foreground, Commons.Color.accent) : Style.normalFillFor(root.foreground, Commons.Color.accent)
+    borderSpec: Border.controlSpec(emphasized ? "selected" : "normal", root.foreground, Commons.Color.accent)
     radius: Style.cornerRadius
     opacity: muted ? 0.5 : 1
     Text {
@@ -205,7 +206,7 @@ Ui.Panel {
       anchors.centerIn: parent
       text: badge.caption
       textFormat: Text.PlainText
-      color: badge.emphasized ? Color.accent : root.dim
+      color: badge.emphasized ? Commons.Color.accent : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
@@ -218,7 +219,7 @@ Ui.Panel {
     property string description: ""
     Layout.fillWidth: true
     spacing: Style.space(14)
-    BodyText { Layout.fillWidth: false; text: empty.icon; color: Color.accent; font.pixelSize: Style.font.display; Accessible.ignored: true }
+    BodyText { Layout.fillWidth: false; text: empty.icon; color: Commons.Color.accent; font.pixelSize: Style.font.display; Accessible.ignored: true }
     ColumnLayout {
       Layout.fillWidth: true
       spacing: Style.space(4)
@@ -277,13 +278,13 @@ Ui.Panel {
             iconComponent: Ui.BorderSurface {
               implicitWidth: Style.space(48)
               implicitHeight: Style.space(48)
-              color: Style.selectedFillFor(root.foreground, Color.accent)
+              color: Style.selectedFillFor(root.foreground, Commons.Color.accent)
               radius: Style.cornerRadius
               Text {
                 anchors.centerIn: parent
                 text: "󰒗"
                 textFormat: Text.PlainText
-                color: Color.accent
+                color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.heading
                 Accessible.ignored: true
@@ -390,8 +391,8 @@ Ui.Panel {
           }
           SectionCard {
             visible: service && service.errorText !== ""
-            borderSpec: Border.controlSpec("normal", Color.urgent, Color.urgent)
-            BodyText { text: root.tr("Attention required", "Revisa este problema"); color: Color.urgent; font.bold: true }
+            borderSpec: Border.controlSpec("normal", Commons.Color.urgent, Commons.Color.urgent)
+            BodyText { text: root.tr("Attention required", "Revisa este problema"); color: Commons.Color.urgent; font.bold: true }
             BodyText { text: service ? service.errorText : ""; font.pixelSize: Style.font.bodySmall; wrapMode: Text.WrapAnywhere }
             ActionButton { text: root.tr("Dismiss", "Limpiar"); onClicked: service.clearErrors() }
           }
@@ -571,8 +572,8 @@ Ui.Panel {
               required property var transferData
               Layout.fillWidth: true
               implicitHeight: transferColumn.implicitHeight + Style.space(28)
-              color: Color.popups.background
-              borderSpec: Border.controlSpec(transferData.id === root.highlightedTransfer ? "selected" : "normal", root.foreground, Color.accent)
+              color: Commons.Color.popups.background
+              borderSpec: Border.controlSpec(transferData.id === root.highlightedTransfer ? "selected" : "normal", root.foreground, Commons.Color.accent)
               radius: Style.cornerRadius
               ColumnLayout {
                 id: transferColumn
@@ -586,7 +587,7 @@ Ui.Panel {
                   BodyText {
                     Layout.fillWidth: false
                     text: card.transferData.state === "completed" ? "󰄬" : card.transferData.direction === "inbound" ? "󰇚" : "󰇘"
-                    color: card.transferData.state === "failed" ? Color.urgent : Color.accent
+                    color: card.transferData.state === "failed" ? Commons.Color.urgent : Commons.Color.accent
                     font.pixelSize: Style.font.heading
                     Accessible.ignored: true
                   }
@@ -606,7 +607,7 @@ Ui.Panel {
                   visible: !!card.transferData.pin_code && !root.terminal(card.transferData.state)
                   Layout.fillWidth: true
                   implicitHeight: pinColumn.implicitHeight + Style.space(16)
-                  color: Style.selectedFillFor(root.foreground, Color.accent)
+                  color: Style.selectedFillFor(root.foreground, Commons.Color.accent)
                   radius: Style.cornerRadius
                   ColumnLayout {
                     id: pinColumn
@@ -619,7 +620,7 @@ Ui.Panel {
                     BodyText {
                       text: card.transferData.pin_code || ""
                       font.pixelSize: Style.font.title
-                      color: Color.accent
+                      color: Commons.Color.accent
                       font.letterSpacing: Style.space(3)
                       font.bold: true
                       Accessible.name: "PIN: " + text
@@ -641,10 +642,10 @@ Ui.Panel {
                   to: Math.max(1, Number(card.transferData.total_bytes))
                   value: Number(card.transferData.transferred_bytes)
                   indeterminate: false
-                  background: Rectangle { implicitHeight: Style.space(6); color: Style.normalFillFor(root.foreground, Color.accent); radius: Style.cornerRadius }
+                  background: Rectangle { implicitHeight: Style.space(6); color: Style.normalFillFor(root.foreground, Commons.Color.accent); radius: Style.cornerRadius }
                   contentItem: Item {
                     implicitHeight: Style.space(6)
-                    Rectangle { width: parent.width * Math.min(1, Number(card.transferData.transferred_bytes) / Math.max(1, Number(card.transferData.total_bytes))); height: parent.height; radius: Style.cornerRadius; color: Style.selectedStateColor(root.foreground, Color.accent) }
+                    Rectangle { width: parent.width * Math.min(1, Number(card.transferData.transferred_bytes) / Math.max(1, Number(card.transferData.total_bytes))); height: parent.height; radius: Style.cornerRadius; color: Style.selectedStateColor(root.foreground, Commons.Color.accent) }
                   }
                 }
                 RowLayout {
@@ -654,11 +655,11 @@ Ui.Panel {
                     Layout.fillWidth: false
                     visible: Number(card.transferData.total_bytes) > 0 && (card.transferData.state === "transferring" || card.transferData.state === "completed")
                     text: Math.min(100, Math.floor(Number(card.transferData.transferred_bytes) * 100 / Math.max(1, Number(card.transferData.total_bytes)))) + "%"
-                    color: Color.accent
+                    color: Commons.Color.accent
                     font.pixelSize: Style.font.caption
                   }
                 }
-                BodyText { visible: !!card.transferData.error; text: card.transferData.error || ""; color: Color.urgent }
+                BodyText { visible: !!card.transferData.error; text: card.transferData.error || ""; color: Commons.Color.urgent }
                 ColumnLayout {
                   visible: !root.terminal(card.transferData.state)
                   Layout.fillWidth: true

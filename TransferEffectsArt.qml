@@ -1,5 +1,5 @@
 import QtQuick
-import qs.Commons
+import qs.Commons as Commons
 
 // Four narrow textures around the protected card, or one small courier texture.
 // Nothing is painted inside the card + safety margin, including bloom/trails.
@@ -13,11 +13,11 @@ Item {
   property bool previewing: false
   property int activityCount: 0
   property string language: "en"
-  readonly property color ink: Color.popups.text
-  readonly property color accent: Color.accent
-  readonly property color soft: Color.muted
-  readonly property color paper: Color.popups.background
-  readonly property real unit: Style.space(1)
+  readonly property color ink: Commons.Color.popups.text
+  readonly property color accent: Commons.Color.accent
+  readonly property color soft: Commons.Color.muted
+  readonly property color paper: Commons.Color.popups.background
+  readonly property real unit: Commons.Style.space(1)
   readonly property var bands: {
     if (!halo) return [Qt.rect(0, 0, width, height)]
     var p = protectedRect
@@ -278,18 +278,18 @@ Item {
 
   Column {
     visible: root.active && !root.halo
-    x: Style.space(10)
-    y: Style.space(114)
-    width: root.width - Style.space(20)
-    spacing: Style.space(2)
+    x: Commons.Style.space(10)
+    y: Commons.Style.space(114)
+    width: root.width - Commons.Style.space(20)
+    spacing: Commons.Style.space(2)
     Text {
       width: parent.width
       horizontalAlignment: Text.AlignHCenter
       text: (root.previewing ? (root.language === "es" ? "VISTA PREVIA · " : "UI PREVIEW · ") : "") + "ALPHA · " + root.activityCount
       color: root.soft
-      font.family: Style.font.family
-      font.pixelSize: Style.space(9)
-      font.letterSpacing: Style.space(1)
+      font.family: Commons.Style.font.family
+      font.pixelSize: Commons.Style.space(9)
+      font.letterSpacing: Commons.Style.space(1)
       textFormat: Text.PlainText
       elide: Text.ElideRight
     }
@@ -298,8 +298,8 @@ Item {
       horizontalAlignment: Text.AlignHCenter
       text: root.caption
       color: root.ink
-      font.family: Style.font.family
-      font.pixelSize: Style.space(11)
+      font.family: Commons.Style.font.family
+      font.pixelSize: Commons.Style.space(11)
       textFormat: Text.PlainText
       elide: Text.ElideRight
     }
@@ -308,8 +308,8 @@ Item {
       horizontalAlignment: Text.AlignHCenter
       text: root.mediumCaption
       color: root.soft
-      font.family: Style.font.family
-      font.pixelSize: Style.space(9)
+      font.family: Commons.Style.font.family
+      font.pixelSize: Commons.Style.space(9)
       textFormat: Text.PlainText
       elide: Text.ElideRight
     }
