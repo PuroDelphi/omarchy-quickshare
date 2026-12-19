@@ -23,10 +23,12 @@ install_verified_package() {
     trap "exit 129" HUP
     trap "exit 130" INT
     trap "exit 143" TERM
-    # The input is opened as the invoking user. Only root writes the copy.
+    # The unprivileged reader receives only a pipe, never a writable descriptor
+    # for the protected copy. The root writer alone opens that destination.
     # Leave the terminal on stdin for the usual pacman confirmation prompt.
     /usr/bin/setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --no-new-privs \
-      -- /usr/bin/dd "if=$source_path" iflag=nofollow,nonblock status=none > "$package"
+      -- /usr/bin/dd "if=$source_path" iflag=nofollow,nonblock status=none |
+      /usr/bin/dd "of=$package" oflag=nofollow status=none
     actual_digest=$(/usr/bin/sha256sum < "$package")
     [[ ${actual_digest%% *} == "$expected_digest" ]] || exit 1
     [[ $(/usr/bin/pacman -Qp -- "$package") == "$expected_identity" ]] || exit 1
@@ -46,8 +48,8 @@ if package_installed; then
   if [[ $ACTION == update ]] || ! backend_supported "$SYSTEM_BINARY"; then
     require_commands makepkg cargo rustc protoc pkg-config sudo setpriv
     confirm \
-      'Build the current checkout and authorize sudo pacman -U for the Quick Share package? Shared dependencies will not be removed. [y/N]' \
-      '¿Compilar el checkout actual y autorizar sudo pacman -U para el paquete Quick Share? No se retirarán dependencias compartidas. [s/N]' || exit 2
+      'Build this checkout and authorize a root-owned, verified Quick Share package installation? Pacman will ask for confirmation; shared dependencies will not be removed. [y/N]' \
+      '¿Compilar este checkout y autorizar la instalación verificada de Quick Share desde una copia propiedad de root? Pacman pedirá confirmación; no se retirarán dependencias compartidas. [s/N]' || exit 2
     QUICKSHARE_PACKAGE_OUTPUT="$STAGE/packages" bash "$ROOT/scripts/build-package.sh" --noconfirm
     shopt -s nullglob
     PACKAGES=("$STAGE/packages/"omarchy-quickshare-[0-9]*.pkg.tar{,.*})
@@ -104,7 +106,7 @@ else
     'The built backend is not a supported stable version.' 'El servicio compilado no es una versión estable compatible.'
   # Preserve matching GPL corresponding source alongside all notices, not a mutable Git URL alone.
   tar --exclude=target --exclude=.git --exclude=__pycache__ --exclude='*.pyc' -czf "$STAGE/source.tar.gz" -C "$ROOT" \
-    Cargo.toml Cargo.lock src vendor scripts packaging manifest.json Service.qml BarWidget.qml Panel.qml TransferEffects.qml TransferEffectsArt.qml nautilus LICENSE
+    Cargo.toml Cargo.lock src vendor scripts tests packaging manifest.json Service.qml BarWidget.qml Panel.qml TransferEffects.qml TransferEffectsArt.qml nautilus LICENSE
   check_resources
   pause_service
   install -Dm755 "$BUILT_BINARY" "$BINARY"

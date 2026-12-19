@@ -20,7 +20,7 @@ SYSTEM_PYTHON=/usr/bin/python
 NAUTILUS_PYTHON_LIBRARY=/usr/lib/nautilus/extensions-4/libnautilus-python.so
 NAUTILUS_REGISTERED=false
 LANGUAGE=${QUICKSHARE_LANGUAGE:-en}
-MINIMUM_BACKEND_VERSION=0.3.9
+MINIMUM_BACKEND_VERSION=0.3.10
 backend_version_supported() {
   local version=${1:-} index LC_ALL=C
   local -a actual minimum

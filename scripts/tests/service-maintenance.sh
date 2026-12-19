@@ -83,7 +83,7 @@ prepare_nautilus() {
 # lives under a temporary HOME with spaces; no sudo or host service is touched.
 installer_case() {
   local name=$1 candidate=$2 runtime=$3 answer=$4 build_status=$5 package_status=$6 expected=$7
-  local expected_build=$8 expected_start=$9 active=${10:-inactive} installed=${11:-0.3.9} action=${12:-install}
+  local expected_build=$8 expected_start=$9 active=${10:-inactive} installed=${11:-0.3.10} action=${12:-install}
   local stack=${13:-available} language=${14:-en} registration=${15:-absent}
   local result state checkout command extension output
   CASE_NAME=$name
@@ -94,7 +94,7 @@ installer_case() {
   cp "$ROOT/scripts/"{install.sh,setup-service.sh,service-common.sh} "$checkout/scripts/"
   sed -i 's|/usr/bin/sudo -- /usr/bin/bash|sudo -- /usr/bin/bash|' "$checkout/scripts/install.sh"
   cp "$ROOT/packaging/"{PKGBUILD,omarchy-quickshare.service,system-binary.conf,local-binary.conf} "$checkout/packaging/"
-  printf '{"id":"macondo.quickshare","version":"0.3.9"}\n' > "$checkout/manifest.json"
+  printf '{"id":"macondo.quickshare","version":"0.3.10"}\n' > "$checkout/manifest.json"
   cat >> "$checkout/scripts/service-common.sh" <<'FIXTURE'
 # Test boundaries: isolated package path and optional desktop libraries.
 SYSTEM_BINARY="$CASE_DIR/system-backend"
@@ -155,7 +155,7 @@ FIXTURE
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# == 9 && $1 == -- && $2 == /usr/bin/bash && $3 == -p && $4 == -c && $6 == quickshare-package-install ]] || exit 64
-[[ -f $7 && $8 =~ ^[0-9a-f]{64}$ && $9 == 'omarchy-quickshare 0.3.9-1' ]] || exit 64
+[[ -f $7 && $8 =~ ^[0-9a-f]{64}$ && $9 == 'omarchy-quickshare 0.3.10-1' ]] || exit 64
 printf 'package-install\n' >> "$CASE_DIR/events"
 (( PACKAGE_STATUS == 0 )) || exit "$PACKAGE_STATUS"
 printf '%s\n' "$INSTALLED_VERSION" > "$CASE_DIR/candidate"
@@ -167,7 +167,7 @@ set -euo pipefail
 printf 'build\n' >> "$CASE_DIR/events"
 (( BUILD_STATUS == 0 )) || exit "$BUILD_STATUS"
 mkdir -p "$QUICKSHARE_PACKAGE_OUTPUT"
-printf 'isolated package artifact\n' > "$QUICKSHARE_PACKAGE_OUTPUT/omarchy-quickshare-0.3.9-1-x86_64.pkg.tar.zst"
+printf 'isolated package artifact\n' > "$QUICKSHARE_PACKAGE_OUTPUT/omarchy-quickshare-0.3.10-1-x86_64.pkg.tar.zst"
 FIXTURE
   for command in makepkg cargo rustc protoc pkg-config setpriv; do
     printf '#!/usr/bin/env bash\nexit 64\n' > "$CASE_DIR/bin/$command"
@@ -240,32 +240,32 @@ FIXTURE
   printf '%s: passed\n' "$name"
 }
 
-CURRENT='{"version":1,"backend_version":"0.3.9","transfers":[]}'
-installer_case install-old-upgrades 0.3.8 "$CURRENT" y 0 0 0 1 1
-installer_case repair-old-active-idle 0.3.8 "$CURRENT" y 0 0 0 1 1 active
-installer_case install-old-declined 0.3.8 "$CURRENT" n 0 0 1 0 0 active
-installer_case install-old-build-failure 0.3.8 "$CURRENT" y 23 0 1 1 0 active
-installer_case install-old-package-failure 0.3.8 "$CURRENT" y 0 24 1 1 0 active
-installer_case install-old-package-unchanged 0.3.8 "$CURRENT" y 0 0 1 1 0 inactive 0.3.8
-installer_case install-prerelease-upgrades 0.3.9-alpha "$CURRENT" y 0 0 0 1 1
-installer_case install-current-runtime-old 0.3.9 '{"version":1,"backend_version":"0.3.8"}' y 0 0 1 0 1
-installer_case install-current-runtime-missing 0.3.9 '{"version":1}' y 0 0 1 0 1
-installer_case install-current-runtime-prerelease 0.3.9 '{"version":1,"backend_version":"0.3.9-alpha"}' y 0 0 1 0 1
-installer_case install-current-runtime-malformed 0.3.9 '{"version":1,"backend_version":7}' y 0 0 1 0 1
-installer_case install-current-runtime-invalid-json 0.3.9 'not a snapshot' y 0 0 1 0 1
-installer_case install-current-runtime-wrong-api 0.3.9 '{"version":2,"backend_version":"0.3.9"}' y 0 0 1 0 1
-installer_case install-current-runtime-current 0.3.9 "$CURRENT" y 0 0 0 0 1
-installer_case update-old-active-transfer 0.3.8 "$CURRENT" y 0 0 1 0 0 transferring 0.3.9 update
+CURRENT='{"version":1,"backend_version":"0.3.10","transfers":[]}'
+installer_case install-old-upgrades 0.3.9 "$CURRENT" y 0 0 0 1 1
+installer_case repair-old-active-idle 0.3.9 "$CURRENT" y 0 0 0 1 1 active
+installer_case install-old-declined 0.3.9 "$CURRENT" n 0 0 1 0 0 active
+installer_case install-old-build-failure 0.3.9 "$CURRENT" y 23 0 1 1 0 active
+installer_case install-old-package-failure 0.3.9 "$CURRENT" y 0 24 1 1 0 active
+installer_case install-old-package-unchanged 0.3.9 "$CURRENT" y 0 0 1 1 0 inactive 0.3.9
+installer_case install-prerelease-upgrades 0.3.10-alpha "$CURRENT" y 0 0 0 1 1
+installer_case install-current-runtime-old 0.3.10 '{"version":1,"backend_version":"0.3.9"}' y 0 0 1 0 1
+installer_case install-current-runtime-missing 0.3.10 '{"version":1}' y 0 0 1 0 1
+installer_case install-current-runtime-prerelease 0.3.10 '{"version":1,"backend_version":"0.3.10-alpha"}' y 0 0 1 0 1
+installer_case install-current-runtime-malformed 0.3.10 '{"version":1,"backend_version":7}' y 0 0 1 0 1
+installer_case install-current-runtime-invalid-json 0.3.10 'not a snapshot' y 0 0 1 0 1
+installer_case install-current-runtime-wrong-api 0.3.10 '{"version":2,"backend_version":"0.3.10"}' y 0 0 1 0 1
+installer_case install-current-runtime-current 0.3.10 "$CURRENT" y 0 0 0 0 1
+installer_case update-old-active-transfer 0.3.9 "$CURRENT" y 0 0 1 0 0 transferring 0.3.10 update
 for stack in no-python no-nautilus no-library no-gi; do
-  installer_case "install-$stack" 0.3.9 "$CURRENT" y 0 0 0 0 1 inactive 0.3.9 install "$stack"
-  installer_case "update-$stack-cleans-owned-link" 0.3.8 "$CURRENT" y 0 0 0 1 1 inactive 0.3.9 update "$stack" es owned
+  installer_case "install-$stack" 0.3.10 "$CURRENT" y 0 0 0 0 1 inactive 0.3.10 install "$stack"
+  installer_case "update-$stack-cleans-owned-link" 0.3.9 "$CURRENT" y 0 0 0 1 1 inactive 0.3.10 update "$stack" es owned
 done
-installer_case update-with-nautilus 0.3.8 "$CURRENT" y 0 0 0 1 1 inactive 0.3.9 update available
+installer_case update-with-nautilus 0.3.9 "$CURRENT" y 0 0 0 1 1 inactive 0.3.10 update available
 
 # Direct unit installation also gates the selected executable in both modes,
 # even if a caller bypasses the installer's package/source selection.
 for mode in package source; do
-  for version in 0.3.8 0.3.9-alpha malformed; do
+  for version in 0.3.9 0.3.10-alpha malformed; do
     CASE_NAME="candidate-$mode-$version"
     CASE_DIR="$WORK/$CASE_NAME"
     mkdir -p "$CASE_DIR/state"
@@ -284,7 +284,7 @@ for candidate in "$SYSTEM_BINARY" "$BINARY"; do
   if [[ $MODE == package && $candidate == "$SYSTEM_BINARY" || $MODE == source && $candidate == "$BINARY" ]]; then
     selected=$VERSION
   else
-    selected=0.3.9
+    selected=0.3.10
   fi
   printf '#!/usr/bin/env bash\nprintf "omarchy-quickshare %%s\\n" %q\n' "$selected" > "$candidate"
   chmod +x "$candidate"
@@ -369,10 +369,10 @@ done
 
 CASE_NAME=version-boundaries
 source "$ROOT/scripts/service-common.sh"
-for version in 0.3.9 0.3.10 0.4.0 0.10.0 1.0.0 10.0.0; do
+for version in 0.3.10 0.3.11 0.4.0 0.10.0 1.0.0 10.0.0; do
   assert "stable version $version was rejected" backend_version_supported "$version"
 done
-for version in '' 0.1.2 0.3.5 0.3.6 0.3.7 0.3.8 0.3.9-alpha 0.3.9+build 00.3.9 0.03.9 0.3.09 v0.3.9 '0.3.9 extra' $'0.3.9\n0.3.10'; do
+for version in '' 0.1.2 0.3.5 0.3.6 0.3.7 0.3.9 0.3.10-alpha 0.3.10+build 00.3.10 0.03.9 0.3.09 v0.3.10 '0.3.10 extra' $'0.3.10\n0.3.10'; do
   if backend_version_supported "$version"; then printf 'unsupported version accepted: %q\n' "$version" >&2; exit 1; fi
 done
 printf 'version-boundaries: passed\n'

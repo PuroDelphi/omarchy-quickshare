@@ -40,5 +40,7 @@ jobs:
           done
       - name: Check service maintenance transitions
         run: bash scripts/tests/service-maintenance.sh
+      - name: Check protected package installation
+        run: python3 -m unittest discover -s tests -v
       - name: Check Python extension syntax without importing desktop libraries
         run: python3 -c 'import ast; from pathlib import Path; ast.parse(Path("nautilus/omarchy_quickshare.py").read_text())'

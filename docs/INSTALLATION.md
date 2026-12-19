@@ -33,6 +33,7 @@ Do not run these operations as root. Any necessary system-package authorization 
 | Optional Nautilus action | `nautilus`, `nautilus-python`, system `python`, `python-gobject`, `gtk4`; not required for the backend/panel |
 | Source compilation | Rust/Cargo, `protobuf`/`protoc`, `pkgconf`, D-Bus development files and a C toolchain |
 | Local Arch package build | `base-devel`, `makepkg`, `git` and the source compilation dependencies |
+| Authorized local package installation | `sudo`, `pacman`, coreutils and `util-linux` (`setpriv`); backend-only setup does not require Python |
 
 NetworkManager starts its own `dnsmasq` for shared IPv4. Do **not** enable `dnsmasq.service` just for Quick Share. Setup must not globally disable a firewall or overwrite Omarchy's package-owned desktop files.
 
@@ -62,7 +63,7 @@ An existing `/usr/bin/omarchy-quickshare` package is used rather than silently s
 
 Package changes use the real package manager and require local authorization. Package generation uses source from the current plugin checkout, not an unrelated remote build script or a promised AUR package.
 
-Before installing a locally built update, the authorized installer copies the archive into a private, root-owned directory under `/var/cache`. The original is read with the desktop user's permissions. The installer verifies the SHA-256 digest and the package name and version (including the Arch package revision) of the protected copy. Pacman installs that same copy with its normal confirmation and policy. The digest checks that the copy matches the local build output; it is not a signature for the checkout or a substitute for trusting the build. No archive is installed if verification fails.
+Before installing a locally built update, the authorized installer copies the archive into a private, root-owned directory under `/var/cache` (directory 0700, archive 0600). The original is opened with the desktop user's permissions; that reader receives only a pipe, while a separate root process alone opens the protected destination for writing. The installer verifies the SHA-256 digest and exact package name/version/Arch revision on this protected copy before pacman installs that same copy with its normal confirmation and signature policy. Replacement of the original after hashing is rejected; changing it after the protected copy is complete cannot change the installed bytes. Cleanup runs on success, failure and handled cancellation. The digest verifies the handoff from the local build, not the provenance of the checkout or trustworthiness of its code. No archive is installed if verification fails.
 
 ## Update
 
@@ -72,9 +73,9 @@ Finish or explicitly cancel active transfers first.
 omarchy plugin update macondo.quickshare
 ```
 
-The native updater follows the repository's stable `main` channel. Stable **0.3.9** fixes cancellation and shutdown during Bluetooth recovery and removes Nautilus as a mandatory setup/package dependency. It retains implementation-version enforcement and the earlier mDNS and outgoing-file corrections. **Update both the plugin and backend:** finish or cancel transfers, update the native plugin, then choose **Settings → Service → Update service** and review the terminal's requested changes. Source mode rebuilds the current locked checkout; package mode installs the corresponding Arch package with local authorization. Use **Install service** if setup never completed or needs repair; unsupported packages must be upgraded through the same authorization flow. No silent update hook installs or restarts the daemon.
+The native updater follows the repository's stable `main` channel. Stable **0.3.10** protects the local-package handoff: the authorized installer verifies a private root-owned copy before installing that same copy. It retains the Bluetooth shutdown correction, optional Nautilus integration and earlier security fixes. **Update both the plugin and backend:** finish or cancel transfers, update the native plugin, then choose **Settings → Service → Update service** and review the terminal's authorization requests. Source mode rebuilds the locked checkout; package mode uses the protected package flow. Use **Install service** if setup never completed or needs repair. No silent update hook installs or restarts the daemon.
 
-Backend **0.1.2** introduced the private file-selection handoff and UI-only transfer effects; it is no longer the compatibility/security threshold. The current panel requires a stable **0.3.9 or newer client and running daemon**, including the daemon's implementation-version field. Older, missing, malformed or prerelease identities stay non-operational with an update/repair message. If using the optional Nautilus action, restart Nautilus after saving work so it loads the updated extension.
+Backend **0.1.2** introduced the private file-selection handoff and UI-only transfer effects; it is no longer the compatibility/security threshold. The current panel requires a stable **0.3.10 or newer client and running daemon**, including the daemon's implementation-version field. Older, missing, malformed or prerelease identities stay non-operational with an update/repair message. If using the optional Nautilus action, restart Nautilus after saving work so it loads the updated extension.
 
 Backend **0.2.4** includes the bounded discovery lifecycle plus the incoming LAN-first/shared-port improvements from alpha. Updating QML or reloading the shell alone does not update the running daemon. Update the native plugin, then use its explicit service update action to apply these backend changes. An older marketplace snapshot does not verify the newer upstream code.
 
@@ -169,11 +170,11 @@ Actions are `install`, `update` and `remove`; language can be `en` or `es`. This
 
 Package builds use the user's cache rather than memory-backed `/tmp` by default and remove their temporary work directory when finished. An explicit `TMPDIR` takes precedence; choose a filesystem with enough space for the Rust build.
 
-## Stable 0.3.9 and matching backend
+## Stable 0.3.10 and matching backend
 
-Stable **0.3.9** on `main`, the channel used for the marketplace submission, addresses shutdown during Bluetooth reconstruction and permits installation without Nautilus. It retains required-backend checks, mDNS reception/resource bounds, outgoing-file protection, native QR and Bluetooth limits. Update through the [native lifecycle](#update), finish or cancel transfers, then choose **Settings → Service → Update service** and review the requested changes. Use **Install service** if backend setup has never completed or requires repair. A shell reload alone does not apply backend corrections. Recovery does not power on the adapter or retry an interrupted transfer; historical errors can remain visible after recovery.
+Stable **0.3.10** on `main`, the channel used for the marketplace request, protects the package-installation boundary while retaining bounded Bluetooth shutdown, optional Nautilus integration, implementation-version checks and previous transport/file/resource fixes. Finish or cancel transfers, then use **Settings → Service → Update service** after updating the native plugin. Use **Install service** if setup never completed or requires repair. A shell reload alone does not update the backend.
 
-The stable application/source version, Arch `pkgver` and shared required stable security minimum are all **0.3.9**; there is no prerelease `_sourcever` distinction. Older executables, including 0.3.8 with its original rebuild/shutdown behavior, must be upgraded. API version 1 by itself is not enough to satisfy the running-implementation gate.
+The stable application/source version, Arch `pkgver` and shared required stable minimum are all **0.3.10**. Older releases, including 0.3.9 with its original unprotected package handoff, must be updated. API version 1 alone does not satisfy the running-implementation gate.
 
 Setup validates the selected executable before service enable/start and then validates API version 1 plus `backend_version` from the executing daemon. A newer client talking to an old daemon cannot report successful repair or unlock sharing. Missing/invalid runtime identity leaves setup disabled and stops the newly started service, without registering the optional Nautilus action. Version checks do not bypass ownership, transfer-idle or terminal-authorization requirements; preferences and received files remain untouched.
 
@@ -191,4 +192,4 @@ omarchy restart shell
 
 These commands do not force a checkout or discard modifications; if Git reports conflicting or divergent local changes, preserve and resolve them before continuing rather than resetting the checkout. A plugin update requires a checkout that can advance safely to upstream `main`.
 
-The plugin ID remains `macondo.quickshare`. Configuration, language, the saved transfer-effects choice, download destination and received files remain in their existing locations. Older backends do not gain the lifecycle, implementation-version, mDNS, DNS-limit or outgoing-file corrections from a shell reload. To install stable **0.3.9**, finish or cancel transfers, choose **Update service** and review the terminal's requested changes. Use **Install service** if backend setup never completed or needs repair.
+The plugin ID remains `macondo.quickshare`. Configuration, language, the saved transfer-effects choice, download destination and received files remain in their existing locations. Older backends do not gain the lifecycle, implementation-version, mDNS, DNS-limit or outgoing-file corrections from a shell reload. To install stable **0.3.10**, finish or cancel transfers, choose **Update service** and review the terminal's requested changes. Use **Install service** if backend setup never completed or needs repair.

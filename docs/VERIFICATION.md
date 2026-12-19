@@ -253,6 +253,14 @@ The actual debug executable ran against a private D-Bus fixture whose BlueZ Obje
 
 The original optimized executable extracted from the published 0.3.8 package was rejected by the new production executable-version predicate. An API1/0.3.8 identity fixture was likewise rejected; the real new daemon reported 0.3.9. The required stable minimum is now 0.3.9. No installed host service/package, physical radio, host network configuration, preferences or received files were changed. No physical Android transfer, Flea menu extension or confirmation of unresponsive firmware/kernel I/O is claimed.
 
+## Protected local package handoff — 0.3.10
+
+The [marketplace follow-up](https://github.com/omacom/omarchy-plugin-marketplace/issues/15093#issuecomment-7497337170) is addressed by PR [#8](https://github.com/PuroDelphi/omarchy-quickshare/pull/8) and a follow-up that keeps the protected archive's write descriptor exclusively with root. The original is opened as the desktop user; its bytes pass through a pipe to a separate root writer. Digest and exact package name/version/revision are checked on the private copy before handing that same path to pacman under its normal policy.
+
+Eight package-handoff tests and 45 maintenance cases passed. The handoff fixtures cover changes to the original before and after copying, the unprivileged reader's output descriptor, exact identity, invalid artefacts, failed installation and cleanup. The maintenance fixtures also cover authorised repair of an old package and rejection of an unsupported executable or runtime identity. These tests substitute host privilege, package-manager and service-manager boundaries. Shell syntax, Python-extension AST syntax, native plugin validation, and 23 application Rust tests passed; the built client reports 0.3.10.
+
+The SHA-256 comparison checks consistency across the local handoff, not provenance of the source checkout. Normal pacman confirmation and signature policy remain in effect.
+
 ## Evidence interpretation
 
 Successful transfer means engine completion plus the stated integrity method. A valid media container, a round trip, a capability label or 0/0 bytes alone is not independent destination integrity.
