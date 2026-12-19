@@ -73,7 +73,7 @@ Finish or explicitly cancel active transfers first.
 omarchy plugin update macondo.quickshare
 ```
 
-The native updater follows the repository's stable `main` channel. Stable **0.3.10** protects the local-package handoff: the authorized installer verifies a private root-owned copy before installing that same copy. It retains the Bluetooth shutdown correction, optional Nautilus integration and earlier security fixes. **Update both the plugin and backend:** finish or cancel transfers, update the native plugin, then choose **Settings → Service → Update service** and review the terminal's authorization requests. Source mode rebuilds the locked checkout; package mode uses the protected package flow. Use **Install service** if setup never completed or needs repair. No silent update hook installs or restarts the daemon.
+The native updater follows the repository's stable `main` channel, which can be newer than the Marketplace's verified snapshot. Stable **0.3.11** fixes theme colors on Qt 6.12 and fits the Quick Share icon to vertical bars. If your client and running daemon are already **0.3.10 or newer**, updating the plugin is enough for these fixes. Otherwise, choose **Settings → Service → Update service** and review the terminal's authorization requests. Source mode rebuilds the locked checkout; package mode uses the protected package flow. Use **Install service** if setup never completed or needs repair. No silent update hook installs or restarts the daemon.
 
 Backend **0.1.2** introduced the private file-selection handoff and UI-only transfer effects; it is no longer the compatibility/security threshold. The current panel requires a stable **0.3.10 or newer client and running daemon**, including the daemon's implementation-version field. Older, missing, malformed or prerelease identities stay non-operational with an update/repair message. If using the optional Nautilus action, restart Nautilus after saving work so it loads the updated extension.
 
@@ -170,11 +170,9 @@ Actions are `install`, `update` and `remove`; language can be `en` or `es`. This
 
 Package builds use the user's cache rather than memory-backed `/tmp` by default and remove their temporary work directory when finished. An explicit `TMPDIR` takes precedence; choose a filesystem with enough space for the Rust build.
 
-## Stable 0.3.10 and matching backend
+## Stable 0.3.11 and backend compatibility
 
-Stable **0.3.10** on `main`, the channel used for the marketplace request, protects the package-installation boundary while retaining bounded Bluetooth shutdown, optional Nautilus integration, implementation-version checks and previous transport/file/resource fixes. Finish or cancel transfers, then use **Settings → Service → Update service** after updating the native plugin. Use **Install service** if setup never completed or requires repair. A shell reload alone does not update the backend.
-
-The stable application/source version, Arch `pkgver` and shared required stable minimum are all **0.3.10**. Older releases, including 0.3.9 with its original unprotected package handoff, must be updated. API version 1 alone does not satisfy the running-implementation gate.
+The stable plugin, application source and Arch package are version **0.3.11**. The backend minimum remains **0.3.10**: this release changes the shell UI, not the transfer service. Version 0.3.10 introduced a protected package handoff that verifies a private root-owned copy before installing that same copy. Older backends must be updated; API version 1 alone does not satisfy the running-implementation gate.
 
 Setup validates the selected executable before service enable/start and then validates API version 1 plus `backend_version` from the executing daemon. A newer client talking to an old daemon cannot report successful repair or unlock sharing. Missing/invalid runtime identity leaves setup disabled and stops the newly started service, without registering the optional Nautilus action. Version checks do not bypass ownership, transfer-idle or terminal-authorization requirements; preferences and received files remain untouched.
 
@@ -192,4 +190,4 @@ omarchy restart shell
 
 These commands do not force a checkout or discard modifications; if Git reports conflicting or divergent local changes, preserve and resolve them before continuing rather than resetting the checkout. A plugin update requires a checkout that can advance safely to upstream `main`.
 
-The plugin ID remains `macondo.quickshare`. Configuration, language, the saved transfer-effects choice, download destination and received files remain in their existing locations. Older backends do not gain the lifecycle, implementation-version, mDNS, DNS-limit or outgoing-file corrections from a shell reload. To install stable **0.3.10**, finish or cancel transfers, choose **Update service** and review the terminal's requested changes. Use **Install service** if backend setup never completed or needs repair.
+The plugin ID remains `macondo.quickshare`. Configuration, language, the saved transfer-effects choice, download destination and received files remain in their existing locations. If the backend is older than **0.3.10**, finish or cancel transfers, choose **Update service** and review the terminal's requested changes. Use **Install service** if backend setup never completed or needs repair.

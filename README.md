@@ -68,7 +68,7 @@ omarchy plugin update macondo.quickshare
 
 Open **Settings** in the panel to reveal the **Service** controls, then select **Update service**. This updates the Rust backend from the current plugin checkout; system-package changes require terminal authorization. Backend/client **0.3.10 or newer** is required: installation/repair and the panel verify the installed executable and the running daemon's implementation version, not only the snapshot API number. Install service also offers an authorized upgrade of an older system package. Updating the panel or reloading the shell alone does not update an older daemon.
 
-Stable **0.3.10** protects package installation with a private root-owned copy, verified digest and exact package identity before pacman runs. It retains the Bluetooth shutdown correction and optional Nautilus integration. Update the plugin and then **Update service**; use **Install service** if setup never completed. Preferences and received files are preserved.
+Stable **0.3.11** fixes theme colors on Omarchy 4.5 / 4.6+ (Qt 6.12) and fits the Quick Share icon to both side bars. Updating the plugin is enough for this fix if your client and running daemon are already **0.3.10 or newer**. The protected package installation from 0.3.10, bounded Bluetooth shutdown and optional Nautilus integration are unchanged. Preferences and received files are preserved.
 
 To uninstall, open **Settings**, select **Remove service** first, then run:
 
