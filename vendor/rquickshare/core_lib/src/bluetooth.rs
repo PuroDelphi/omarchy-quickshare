@@ -53,12 +53,15 @@
 //! Discovery owned by other clients causes a reported fail-closed state, not
 //! foreign StopDiscovery, radio power cycling or assumed firmware recovery.
 //! Visible mode alternates confirmed advertising (8s) and discovery (4s).
-//! All live LE bearers defer role transitions, even without a metadata read.
+//! Live LE bearers defer advertising transitions and new discovery sessions,
+//! even without a metadata read. An owned background scan can stop early.
 //! Read-only kernel snapshots distinguish LE from unrelated Classic links.
 //! Cancellation is not a fabricated disconnect and never disconnects a peer.
-//! Hidden mode otherwise scans continuously. There is no stable own scan+AD
-//! concurrency. Scheduled withdrawal retains GATT, Classic discoverability,
-//! the server profile and every established file-data socket. An expired scan
+//! Hidden mode alternates discovery (4s) and radio-idle gaps (8s) to give
+//! paired peripherals a chance to reconnect without our active scan. There is
+//! no stable own scan+AD concurrency. Scheduled withdrawal retains GATT,
+//! Classic discoverability, the server profile and established file-data
+//! sockets. An expired scan
 //! window cannot restart after a delayed GATT cleanup. The healthy policy cycle
 //! is 12s (<45s peer lease); confirmation/readers/cleanup may defer it. Failures
 //! stop the scheduler rather than retry/reset.
@@ -115,6 +118,7 @@ const PEER_LIFETIME: Duration = Duration::from_secs(45);
 const BLE_GATT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BLE_ADVERTISING_WINDOW: Duration = Duration::from_secs(8);
 const BLE_SCANNING_WINDOW: Duration = Duration::from_secs(4);
+const BLE_BACKGROUND_IDLE_WINDOW: Duration = Duration::from_secs(8);
 const MAX_ENDPOINT_INFO: usize = 131;
 const SDP_PSM: u16 = 1;
 const SDP_MTU: u16 = 1024;
@@ -240,6 +244,18 @@ struct RadioState {
 enum BleRole {
     Advertising,
     Scanning,
+    BackgroundScanning,
+    BackgroundIdle,
+}
+
+impl BleRole {
+    fn is_background(self) -> bool {
+        matches!(self, Self::BackgroundScanning | Self::BackgroundIdle)
+    }
+
+    fn is_scanning(self) -> bool {
+        matches!(self, Self::Scanning | Self::BackgroundScanning)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,7 +268,8 @@ impl BleRoleWindow {
     fn new(role: BleRole, now: Instant) -> Self {
         let duration = match role {
             BleRole::Advertising => BLE_ADVERTISING_WINDOW,
-            BleRole::Scanning => BLE_SCANNING_WINDOW,
+            BleRole::Scanning | BleRole::BackgroundScanning => BLE_SCANNING_WINDOW,
+            BleRole::BackgroundIdle => BLE_BACKGROUND_IDLE_WINDOW,
         };
         Self {
             role,
@@ -264,6 +281,8 @@ impl BleRoleWindow {
         let role = match self.role {
             BleRole::Advertising => BleRole::Scanning,
             BleRole::Scanning => BleRole::Advertising,
+            BleRole::BackgroundScanning => BleRole::BackgroundIdle,
+            BleRole::BackgroundIdle => BleRole::BackgroundScanning,
         };
         // A delayed transition grants the next full policy window, never a
         // burst of catch-up Start/Stop commands for missed timer ticks.
@@ -279,7 +298,7 @@ impl RadioState {
             && !self.le_connected
             && self
                 .window
-                .is_none_or(|window| window.role == BleRole::Scanning && now < window.until)
+                .is_some_and(|window| window.role.is_scanning() && now < window.until)
     }
 
     fn role_transition_due(&self, now: Instant) -> bool {
@@ -497,13 +516,76 @@ impl RadioCoordinator {
             return Ok(());
         }
         self.refresh_connections(state)?;
+        // No advertisement role means background discovery, never an
+        // unbounded scan. An expired window cannot be refreshed by GATT
+        // cleanup or by repeated calls to resume.
+        let entering = state.scan_requested && !state.failed && !state.le_connected
+            && !state.advertisement_active && state.window.is_none();
+        if entering {
+            self.set_window(state, Some(BleRoleWindow::new(
+                BleRole::BackgroundScanning, Instant::now(),
+            )));
+        }
         if state.permits_scan(Instant::now()) && !state.scan_active {
             if let Err(error) = self.start(state).await {
                 state.failed = true;
                 return Err(error);
             }
+            if entering && state.scan_active {
+                self.set_window(state, Some(BleRoleWindow::new(
+                    BleRole::BackgroundScanning, Instant::now(),
+                )));
+            }
         }
         Ok(())
+    }
+
+    // Stop only our discovery session. The idle window starts after
+    // StopDiscovery is confirmed, and is not extended by repeated wakeups.
+    async fn enter_background_idle(&self, state: &mut RadioState) -> Result<()> {
+        if state.scan_active {
+            if let Err(error) = self.stop(state).await {
+                state.failed = true;
+                return Err(error);
+            }
+        }
+        self.set_window(state, Some(BleRoleWindow::new(
+            BleRole::BackgroundIdle, Instant::now(),
+        )));
+        Ok(())
+    }
+
+    async fn advance_background_role(&self, ctk: &CancellationToken) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let Some(window) = state.window.filter(|window| window.role.is_background()) else {
+            return Ok(());
+        };
+        if ctk.is_cancelled() || self.shutdown.token.is_cancelled() || !state.scan_requested {
+            self.set_window(&mut state, None);
+            return Ok(());
+        }
+        ensure!(!state.failed, "Bluetooth radio coordination is failed closed");
+        self.refresh_connections(&mut state)?;
+        if !state.role_transition_due(Instant::now()) {
+            return Ok(());
+        }
+        match window.role {
+            BleRole::BackgroundScanning => self.enter_background_idle(&mut state).await,
+            BleRole::BackgroundIdle => {
+                // The next full scan starts only after confirmed StartDiscovery.
+                self.set_window(&mut state, Some(BleRoleWindow::new(
+                    BleRole::BackgroundScanning, Instant::now(),
+                )));
+                self.resume(&mut state).await?;
+                if state.scan_active {
+                    self.set_window(&mut state, Some(BleRoleWindow::new(
+                        BleRole::BackgroundScanning, Instant::now(),
+                    )));
+                }
+                Ok(())
+            }
+            _ => unreachable!("only background roles reach this scheduler"),
+        }
     }
 
     async fn set_scanning(&self, requested: bool) -> Result<()> {
@@ -533,6 +615,9 @@ impl RadioCoordinator {
                 .await?;
                 self.resume(&mut state).await
             } else {
+                if state.window.is_some_and(|window| window.role.is_background()) {
+                    self.set_window(&mut state, None);
+                }
                 self.stop(&mut state).await?;
                 let empty: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
                 bluez_call(
@@ -781,7 +866,17 @@ impl Bluetooth {
                 let reading = {
                     let mut state = self.radio.state.lock().await;
                     self.radio.refresh_connections(&mut state)?;
-                    if !requested && visible.is_none() {
+                    // A newly connected peripheral should not have to wait
+                    // for our background scan to expire. Never disconnect it
+                    // or stop a discovery session owned by another client.
+                    if state.le_connected && state.scan_active
+                        && state.window.is_some_and(|window| window.role == BleRole::BackgroundScanning)
+                    {
+                        self.radio.enter_background_idle(&mut state).await?;
+                    }
+                    if (!requested && visible.is_none())
+                        || (visible.is_some() && state.window.is_none() && !state.advertisement_active)
+                    {
                         self.radio.resume(&mut state).await?;
                     }
                     state.le_connected
@@ -847,11 +942,14 @@ impl Bluetooth {
                                 None => std::future::pending::<()>().await,
                             }
                         }
-                    }, if reading || visible.as_ref().is_some_and(|announcements| announcements.ble.is_some()) => {
+                    }, if reading || window.is_some() => {
                         if reading { continue; }
-                        if *visibility.borrow() == Visibility::Invisible { continue; }
-                        if let Some(announcements) = visible.as_mut() {
-                            announcements.advance_role(&ctk, &visibility).await?;
+                        if window.is_some_and(|window| window.role.is_background()) {
+                            self.radio.advance_background_role(&ctk).await?;
+                        } else if *visibility.borrow() != Visibility::Invisible {
+                            if let Some(announcements) = visible.as_mut() {
+                                announcements.advance_role(&ctk, &visibility).await?;
+                            }
                         }
                     }
                 }
@@ -2276,6 +2374,7 @@ impl Announcements {
                 BleRole::Advertising => {
                     ble.publish_advertisement(&mut state).await?;
                 }
+                _ => bail!("background role reached the advertising scheduler"),
             }
             // Window duration starts at confirmed role entry, not at a
             // timer tick before potentially slow D-Bus confirmation.
@@ -3116,10 +3215,80 @@ mod tests {
         assert!(!state.permits_scan(resumed.until - Duration::from_nanos(1)));
         state.advertisement_active = false;
         assert!(state.permits_scan(resumed.until - Duration::from_nanos(1)));
-        state.window = None; // Hidden mode no longer has duty-cycle expiration.
-        assert!(state.permits_scan(start + Duration::from_secs(1000)));
+        state.window = None; // No unbounded scan when advertising stops.
+        assert!(!state.permits_scan(start + Duration::from_secs(1000)));
+        state.window = Some(BleRoleWindow::new(BleRole::BackgroundScanning, start));
+        assert!(state.permits_scan(start));
         state.failed = true;
         assert!(!state.permits_scan(start));
+    }
+
+    #[test]
+    fn background_scan_has_bounded_windows_and_no_advertising() {
+        let now = Instant::now();
+        let scan = BleRoleWindow::new(BleRole::BackgroundScanning, now);
+        let mut state = RadioState {
+            scan_requested: true,
+            scan_active: false,
+            failed: false,
+            advertisement_active: false,
+            window: Some(scan),
+            le_connected: false,
+        };
+        assert!(state.permits_scan(now));
+        assert!(!state.permits_scan(scan.until));
+        assert!(state.role_transition_due(scan.until));
+        let delayed = scan.until + Duration::from_secs(5);
+        let idle = scan.next(delayed);
+        assert_eq!(idle.role, BleRole::BackgroundIdle);
+        assert_eq!(idle.until, delayed + BLE_BACKGROUND_IDLE_WINDOW);
+        state.window = Some(idle);
+        assert!(!state.permits_scan(delayed));
+        assert!(!state.permits_scan(idle.until));
+        assert!(!state.role_transition_due(idle.until - Duration::from_nanos(1)));
+        assert!(state.role_transition_due(idle.until));
+        let next_scan = idle.next(idle.until);
+        assert_eq!(next_scan.role, BleRole::BackgroundScanning);
+        state.window = Some(next_scan);
+        assert!(state.permits_scan(idle.until));
+        assert_eq!(next_scan.until - idle.until, BLE_SCANNING_WINDOW);
+        assert!(BLE_BACKGROUND_IDLE_WINDOW + BLE_SCANNING_WINDOW < PEER_LIFETIME);
+        state.le_connected = true;
+        assert!(!state.permits_scan(idle.until));
+        assert!(!state.role_transition_due(next_scan.until));
+        state.le_connected = false;
+        state.scan_requested = false;
+        assert!(!state.permits_scan(idle.until));
+        state.scan_requested = true;
+        state.failed = true;
+        assert!(!state.permits_scan(idle.until));
+        assert!(!state.role_transition_due(next_scan.until));
+    }
+
+    #[test]
+    fn background_idle_does_not_consume_queued_gatt_header() {
+        let address = Address::new([1, 2, 3, 4, 5, 6]);
+        let body = encode_ble_service_data(*b"AB12", &fixture_info(), address).unwrap();
+        let header = parse_ble_legacy_header(&encode_ble_legacy_header(&body)).unwrap();
+        let now = Instant::now();
+        let scan = BleRoleWindow::new(BleRole::BackgroundScanning, now);
+        let mut state = RadioState {
+            scan_requested: true,
+            scan_active: false,
+            failed: false,
+            advertisement_active: false,
+            window: Some(scan),
+            le_connected: false,
+        };
+        let mut reads = None;
+        assert!(!state.begin_ble_header_read(&mut reads, header, scan.until));
+        let idle = scan.next(scan.until);
+        state.window = Some(idle);
+        assert!(!state.begin_ble_header_read(&mut reads, header, idle.until));
+        assert!(reads.is_none());
+        state.window = Some(idle.next(idle.until));
+        assert!(state.begin_ble_header_read(&mut reads, header, idle.until));
+        assert!(!state.begin_ble_header_read(&mut reads, header, idle.until));
     }
 
     #[test]
@@ -3158,6 +3327,8 @@ mod tests {
         state.le_connected = links.has_le_bearer().unwrap();
         // Classic remains connected: aggregate Device1 Connected=true must
         // not keep an LE gate closed after its last actual bearer disappears.
+        assert!(!state.permits_scan(now)); // Resume must establish a scan window first.
+        state.window = Some(BleRoleWindow::new(BleRole::BackgroundScanning, now));
         assert!(state.permits_scan(now));
         state.window = Some(ad);
         assert!(state.role_transition_due(ad.until));
@@ -3194,7 +3365,7 @@ mod tests {
             scan_active: false,
             failed: false,
             advertisement_active: false,
-            window: None,
+            window: Some(BleRoleWindow::new(BleRole::BackgroundScanning, now)),
             le_connected: false,
         };
         assert!(radio.begin_ble_header_read(&mut reads, header, now));
